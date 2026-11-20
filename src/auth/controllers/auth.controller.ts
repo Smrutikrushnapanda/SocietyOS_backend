@@ -13,7 +13,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import type { Response } from 'express';
-import { assertSessionOrigin, deliverSession, sessionCredential, clearSessionCookie, writeSessionCookie, sessionPortal } from '../session-cookie';
+import { assertSessionOrigin, deliverSession, sessionCredential, clearSessionCookie, sessionPortal } from '../session-cookie';
 import { ApiTags } from '@nestjs/swagger';
 import { AuthService } from '../auth.service';
 import { AuthGuard } from '../guards/auth.guard';
@@ -155,12 +155,11 @@ export class AuthController {
   @Post('activity')
   @UseGuards(AuthGuard)
   @HttpCode(HttpStatus.OK)
-  async activity(@Request() req: any, @Res({ passthrough: true }) res?: Response) {
+  async activity(@Request() req: any) {
     assertSessionOrigin(req);
-    const result = await this.authService.recordActivity(req.user.sessionId, req.user.id, sessionPortal(req));
-    const token = sessionCredential(req);
-    if (token) writeSessionCookie(req, res, token, result.expiresAt);
-    return result;
+    // Refresh renews cookie expiry. Echoing an activity request's cookie can
+    // overwrite a newer rotated token when responses arrive out of order.
+    return this.authService.recordActivity(req.user.sessionId, req.user.id, sessionPortal(req));
   }
 
   @Get('me')
@@ -171,6 +170,6 @@ export class AuthController {
     if (!userId) {
       throw new UnauthorizedException('Unauthenticated');
     }
-    return this.authService.getAuthContext(userId);
+    return this.authService.getAuthContext(userId, req.headers?.['x-organization-id']);
   }
 }

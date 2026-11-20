@@ -20,9 +20,9 @@ export class CreateComplaintDto {
   @IsUUID()
   resident_id?: string;
 
+  @IsOptional()
   @IsUUID()
-  @IsNotEmpty()
-  flat_id: string;
+  flat_id?: string;
 
   @IsEnum(ComplaintCategory)
   @IsNotEmpty()

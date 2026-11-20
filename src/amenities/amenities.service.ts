@@ -15,7 +15,8 @@ import { AmenityBooking } from '../database/entities/amenity-booking.entity';
 import { Resident } from '../database/entities/resident.entity';
 import { Flat } from '../database/entities/flat.entity';
 import { CreateAmenityDto, UpdateAmenityDto } from './dto/amenity.dto';
-import { CreateAmenityBookingDto, UpdateBookingStatusDto } from './dto/amenity-booking.dto';
+import { CreateAmenityBookingDto, CreateAmenityBookingRangeDto, UpdateBookingStatusDto } from './dto/amenity-booking.dto';
+import { amenityBookingDates, amenitySlotRange, validateAmenityTiming } from './amenity-booking.policy';
 
 @Injectable()
 export class AmenitiesService {
@@ -189,12 +190,23 @@ export class AmenitiesService {
   }
 
   async createBooking(dto: CreateAmenityBookingDto, orgContext: any, userId: string, isResident: boolean): Promise<AmenityBooking> {
+    const [booking] = await this.createBookingsForDates(dto, amenityBookingDates(dto.date, dto.date), orgContext, userId, isResident);
+    return booking;
+  }
+
+  async createBookingRange(dto: CreateAmenityBookingRangeDto, orgContext: any, userId: string, isResident: boolean): Promise<AmenityBooking[]> {
+    const dates = amenityBookingDates(dto.date_from, dto.date_to);
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    if (dates[0] < today) throw new BadRequestException('Booking range cannot start in the past');
+    return this.createBookingsForDates(dto, dates, orgContext, userId, isResident);
+  }
+
+  private async createBookingsForDates(dto: Omit<CreateAmenityBookingDto, 'date'>, dates: string[], orgContext: any, userId: string, isResident: boolean): Promise<AmenityBooking[]> {
     const orgId = this.resolveOrgId(orgContext);
     return this.dataSource.transaction(async (manager) => {
     const repo = manager.getRepository(AmenityBooking);
 
     this.slotRange(dto.slot);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(dto.date) || !Number.isFinite(Date.parse(dto.date)) || new Date(dto.date).toISOString().slice(0, 10) !== dto.date) throw new BadRequestException('Invalid booking date');
     let resident: Resident | null = null;
     if (isResident) {
       resident = await manager.getRepository(Resident).findOne({
@@ -246,8 +258,14 @@ export class AmenitiesService {
     }
 
     this.validateTiming(matchedAmenity, dto.slot);
-    await this.assertAvailable(manager, orgId, matchedAmenity.id, dto.date, dto.slot);
-    const booking = repo.create({
+    for (const date of dates) {
+      try { await this.assertAvailable(manager, orgId, matchedAmenity.id, date, dto.slot); }
+      catch (error) {
+        if (error instanceof ConflictException) throw new ConflictException(`${date}: ${error.message}. No bookings were created.`);
+        throw error;
+      }
+    }
+    const bookings = dates.map(date => repo.create({
       id: randomUUID(),
       organization_id: orgId,
       amenity_id: matchedAmenity?.id || null,
@@ -255,14 +273,14 @@ export class AmenitiesService {
       resident_id: resident?.id ?? null,
       resident: residentName || 'Administrator',
       flat: flatName || '—',
-      date: dto.date,
+      date,
       slot: dto.slot,
       guests: dto.guests,
       amount: dto.amount ?? matchedAmenity?.price ?? 0,
       status: 'Pending',
-    });
+    }));
 
-    return repo.save(booking);
+    return repo.save(bookings);
     });
   }
 
@@ -319,31 +337,11 @@ export class AmenitiesService {
   }
 
   private validateTiming(amenity: Amenity, slot: string): void {
-    const [start, end] = this.slotRange(slot);
-    if (amenity.open_time && amenity.close_time) {
-      const [open, close] = this.slotRange(`${amenity.open_time.slice(0, 5)} - ${amenity.close_time.slice(0, 5)}`);
-      if (start < open || end > close) throw new BadRequestException('Booking must be within amenity operating hours');
-    }
-    const duration = amenity.slot_duration?.match(/^(\d+(?:\.\d+)?)\s*(mins?|minutes?|hrs?|hours?)$/i);
-    if (duration) {
-      const minutes = Number(duration[1]) * (/^(hr|hour)/i.test(duration[2]) ? 60 : 1);
-      if (end - start !== minutes) throw new BadRequestException('Booking must match the configured slot duration');
-    }
+    validateAmenityTiming(amenity, slot);
   }
 
   private slotRange(slot: string): [number, number] {
-    const match = slot.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?\s*[-–]\s*(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
-    if (!match) throw new BadRequestException('Use a time range such as 06:00 AM - 08:00 AM');
-    const minutes = (hour: string, minute: string, period?: string) => {
-      let h = Number(hour); const m = Number(minute);
-      if (m > 59 || (period ? h < 1 || h > 12 : h > 23)) throw new BadRequestException('Invalid booking time');
-      if (period) h = h % 12 + (period.toUpperCase() === 'PM' ? 12 : 0);
-      return h * 60 + m;
-    };
-    const start = minutes(match[1], match[2], match[3]);
-    const end = minutes(match[4], match[5], match[6]);
-    if (end <= start) throw new BadRequestException('Booking end time must be after start time');
-    return [start, end];
+    return amenitySlotRange(slot);
   }
 
   private async assertAvailable(manager: EntityManager, orgId: string, amenityId: string, date: string, slot: string, excludeId?: string): Promise<void> {

@@ -10,17 +10,21 @@ import {
   Inject,
   Req,
   ServiceUnavailableException,
+  Optional,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { Redis } from 'ioredis';
+import { WhatsAppAiService } from './ai/whatsapp-ai.service';
+import { whatsappAiConfig } from './ai/ai.config';
 
 @Controller('whatsapp')
 @ApiTags('whatsapp')
 export class WhatsAppWebhookController {
   private readonly logger = new Logger(WhatsAppWebhookController.name);
 
-  constructor(@Inject('REDIS_CLIENT') private readonly redis: Redis) {}
+  constructor(@Inject('REDIS_CLIENT') private readonly redis: Redis,
+    @Optional() private readonly assistant?: WhatsAppAiService) {}
 
   @Post('webhook')
   @HttpCode(HttpStatus.OK)
@@ -34,7 +38,7 @@ export class WhatsAppWebhookController {
   ) {
     const webhookSecret = process.env.WAHA_WEBHOOK_SECRET;
 
-    if (!webhookSecret?.trim() && process.env.NODE_ENV?.trim().toLowerCase() === 'production') {
+    if (!webhookSecret?.trim() && (whatsappAiConfig().enabled || process.env.NODE_ENV?.trim().toLowerCase() === 'production')) {
       throw new ServiceUnavailableException('Webhook verification is not configured');
     }
     if (webhookSecret?.trim()) {
@@ -63,6 +67,8 @@ export class WhatsAppWebhookController {
         throw new UnauthorizedException('Invalid webhook signature');
       }
     }
+
+    if (body?.event === 'message') return this.assistant?.accept(body) ?? { success: true };
 
     const eventId = body?.id;
     if (eventId && typeof eventId === 'string') {

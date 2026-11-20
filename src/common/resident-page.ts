@@ -1,12 +1,14 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { DataSource, type EntityTarget, type ObjectLiteral, type SelectQueryBuilder } from 'typeorm';
-import { IsIn, IsOptional, IsString, IsUUID } from 'class-validator';
+import { IsDateString, IsIn, IsOptional, IsString, IsUUID } from 'class-validator';
 import { CollectionPageDto } from './pagination.dto';
 import { Resident } from '../database/entities/resident.entity';
 export class ResidentPageDto extends CollectionPageDto {
   @IsOptional() @IsUUID() recordId?: string;
-  @IsOptional() @IsString() @IsIn(['all', 'active', 'completed', 'requested', 'approved', 'checked-in', 'checked-out', 'denied', 'PENDING', 'COMPLETED', 'FAILED', 'REFUNDED', 'OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED', 'REJECTED'])
+  @IsOptional() @IsString() @IsIn(['all', 'active', 'gate-approvals', 'completed', 'requested', 'approved', 'checked-in', 'checked-out', 'denied', 'PENDING', 'COMPLETED', 'FAILED', 'REFUNDED', 'OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED', 'REJECTED'])
   tab?: string;
+  @IsOptional() @IsDateString() dayStart?: string;
+  @IsOptional() @IsDateString() dayEnd?: string;
 }
 export async function residentPage<T extends ObjectLiteral>(source: DataSource, entity: EntityTarget<T>, userId: string, context: { organizationId?: string; organization_id?: string; targetOrganizationId?: string }, query: ResidentPageDto, ownerColumn: 'resident_id' | 'host_resident_id', dateColumn: string, customize?: (query: SelectQueryBuilder<T>) => void) {
   const organizationId = context.targetOrganizationId ?? context.organizationId ?? context.organization_id;

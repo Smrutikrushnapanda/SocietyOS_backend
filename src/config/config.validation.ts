@@ -1,3 +1,5 @@
+import { isPublicHttpsUrl } from './url-validation';
+
 export const envVariables = {
   NODE_ENV: process.env.NODE_ENV,
   PORT: process.env.PORT,
@@ -69,6 +71,16 @@ export const validate = (customEnv?: Record<string, string | undefined>): void =
 
   if (isProduction && !env.WAHA_WEBHOOK_SECRET?.trim()) {
     errors.push('Missing required environment variable in production: WAHA_WEBHOOK_SECRET');
+  }
+
+  const configuredWahaUrl = (env.WAHA_BASE_URL || env.WHATSAPP_BASE_URL || '').trim();
+  if (env.WHATSAPP_AI_ENABLED?.trim().toLowerCase() === 'true') {
+    if (!(env.GROQ_API_KEY || env.groq_api_key)?.trim()) errors.push('Missing GROQ_API_KEY for WhatsApp AI.');
+    if (!env.WAHA_WEBHOOK_SECRET?.trim()) errors.push('Missing WAHA_WEBHOOK_SECRET for WhatsApp AI.');
+    if (env.WHATSAPP_PROVIDER?.trim().toLowerCase() === 'mock') errors.push('WhatsApp AI requires the WAHA provider.');
+  }
+  if (isProduction && configuredWahaUrl && !isPublicHttpsUrl(configuredWahaUrl)) {
+    errors.push('Insecure WAHA_BASE_URL: production must use a public HTTPS URL.');
   }
 
   if (errors.length > 0) {

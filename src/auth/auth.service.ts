@@ -78,12 +78,20 @@ export class AuthService {
 
   private get sessions() { return new AuthSessions(this.redis); }
 
-  private async assertAccountEnabled(userId: string, organizationId?: string): Promise<User> {
+  private async assertAccountEnabled(userId: string, organizationId?: string, portal?: string): Promise<User> {
     const user = await this.getUserRepository().findOneBy({ id: userId });
     if (!user) throw new UnauthorizedException('Account unavailable');
-    if (!this.authorizationService) return user;
+    const requestedPortal = portal?.toLowerCase();
+    const allowedRoles = requestedPortal === 'admin' ? ['SUPER_ADMIN', 'SOCIETY_ADMIN']
+      : requestedPortal === 'resident' ? ['RESIDENT']
+      : requestedPortal === 'guard' ? ['GUARD'] : [];
+    if (!this.authorizationService) {
+      if (portal) throw new UnauthorizedException('Account permissions unavailable');
+      return user;
+    }
     const memberships = await this.authorizationService.getUserMemberships(userId);
     for (const member of memberships) {
+      if (portal && !allowedRoles.includes(member.role)) continue;
       if (member.role === 'SUPER_ADMIN' && member.organizationId === null) return user;
       if (!member.organizationId || (organizationId && member.organizationId !== organizationId)) continue;
       const organization = await this.dataSource.getRepository(Organization).findOneBy({ id: member.organizationId, isActive: true });
@@ -94,11 +102,13 @@ export class AuthService {
       }
       if (member.role === 'GUARD') {
         const staff = await this.dataSource.getRepository(StaffMember).findOneBy({ user_id: userId, organization_id: member.organizationId });
-        if (staff?.status?.toLowerCase() === 'inactive') continue;
+        if (!staff || staff.status?.toLowerCase() === 'inactive') continue;
       }
       return user;
     }
-    throw new UnauthorizedException('Account disabled or membership revoked');
+    throw new UnauthorizedException(portal
+      ? `This account cannot sign in to the ${requestedPortal} portal. Check your access with your society administrator.`
+      : 'Account disabled or membership revoked');
   }
 
   async validateAccessSession(sessionId: string, userId: string, organizationId?: string) {
@@ -118,8 +128,12 @@ export class AuthService {
   }
 
   private async issueSession(user: User, portal?: string) {
-    await this.assertAccountEnabled(user.id);
+    await this.assertAccountEnabled(user.id, undefined, portal);
     const { token, session } = await this.sessions.create(user.id, inactivitySecondsFor(portal));
+    await this.getUserRepository().update(user.id, {
+      isAuthenticated: true,
+      lastLoginAt: new Date(),
+    });
     return this.sessionResponse(user, token, session.id, session.expiresAt);
   }
 
@@ -169,12 +183,6 @@ export class AuthService {
 
     // Reset failed login attempts on successful authentication
     await this.redis.del(attemptsKey);
-
-    // Update user login metadata
-    await userRepository.update(user.id, {
-      isAuthenticated: true,
-      lastLoginAt: new Date(),
-    });
 
     return this.issueSession(user, portal);
   }
@@ -243,31 +251,10 @@ export class AuthService {
       await userRepository.save(user);
     }
 
-    // If a specific portal role is requested, verify user role holding
-    if (user && portalRole && this.authorizationService) {
-      const memberships = await this.authorizationService.getUserMemberships(user.id);
-      const roleNames = memberships.map((m) => m.role.toUpperCase());
-      const normalizedPortal = portalRole.toLowerCase();
-
-      let isAllowed = false;
-      if (normalizedPortal === 'resident') {
-        isAllowed = roleNames.includes('RESIDENT') || roleNames.includes('SUPER_ADMIN');
-      } else if (normalizedPortal === 'guard') {
-        isAllowed = roleNames.includes('GUARD') || roleNames.includes('SUPER_ADMIN');
-      } else if (normalizedPortal === 'admin') {
-        isAllowed =
-          roleNames.includes('SUPER_ADMIN') ||
-          roleNames.includes('SOCIETY_ADMIN') ||
-          roleNames.some((r) => r.includes('ADMIN'));
-      } else {
-        isAllowed = roleNames.length > 0;
-      }
-
-      if (!isAllowed) {
-        throw new BadRequestException(
-          `This mobile number is not registered as a ${normalizedPortal}. Please check the number or contact your society administrator.`,
-        );
-      }
+    if (portalRole || requireRegistered) {
+      const hint = (portalRole || 'resident').toLowerCase();
+      const portal = ['society_admin', 'super_admin'].includes(hint) ? 'admin' : hint;
+      await this.assertAccountEnabled(user.id, undefined, portal);
     }
 
     // Check max OTP requests per hour (hourly cap of 10)
@@ -361,19 +348,15 @@ export class AuthService {
     let user = await this.findUserByPhone(mobileNumber);
 
     if (!user) {
+      if (portal) throw new UnauthorizedException('Account unavailable');
       user = userRepository.create({
         id: this.generateId(),
         mobileNumber,
-        isAuthenticated: true,
+        isAuthenticated: false,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
       await userRepository.save(user);
-    } else {
-      await userRepository.update(user.id, {
-        isAuthenticated: true,
-        lastLoginAt: new Date(),
-      });
     }
 
     return this.issueSession(user, portal);
@@ -524,7 +507,7 @@ export class AuthService {
 
   async refreshToken(refreshToken: string, rotationId?: string, portal?: string) {
     const identity = await this.sessions.lookup(refreshToken);
-    const user = await this.assertAccountEnabled(identity.userId);
+    const user = await this.assertAccountEnabled(identity.userId, undefined, portal);
     const { token, session } = await this.sessions.rotate(refreshToken, identity, rotationId, inactivitySecondsFor(portal));
     return this.sessionResponse(user, token, session.id, session.expiresAt);
   }
@@ -534,7 +517,7 @@ export class AuthService {
     return { success: true };
   }
 
-  async getAuthContext(userId: string) {
+  async getAuthContext(userId: string, organizationId?: string) {
     const userRepository = this.getUserRepository();
     const user = await userRepository.findOneBy({ id: userId });
 
@@ -547,7 +530,17 @@ export class AuthService {
       : [];
 
     let fullName: string | null = null;
-    if (memberships.some((membership) => ['SUPER_ADMIN', 'SOCIETY_ADMIN'].includes(membership.role))) {
+    const guardMembership = memberships.find((membership) =>
+      membership.role === 'GUARD' && membership.organizationId &&
+      (organizationId ? membership.organizationId === organizationId : memberships.length === 1),
+    );
+    if (guardMembership) {
+      const staff = await this.dataSource.getRepository(StaffMember).findOne({
+        where: { user_id: user.id, organization_id: guardMembership.organizationId! },
+        select: { name: true },
+      });
+      fullName = staff?.name?.trim() || null;
+    } else if (memberships.some((membership) => ['SUPER_ADMIN', 'SOCIETY_ADMIN'].includes(membership.role))) {
       const admin = await this.dataSource.getRepository(AdminUser).findOne({
         where: [{ whatsappNumber: normalizeWhatsappNumber(user.mobileNumber) }, { whatsappNumber: user.mobileNumber }],
         select: { fullName: true },

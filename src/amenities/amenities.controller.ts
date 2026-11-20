@@ -23,7 +23,7 @@ import { RequireOrganizationId } from '../authorization/require-permission.decor
 import { AmenitiesService } from './amenities.service';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { CreateAmenityDto, UpdateAmenityDto } from './dto/amenity.dto';
-import { CreateAmenityBookingDto, UpdateBookingStatusDto } from './dto/amenity-booking.dto';
+import { CreateAmenityBookingDto, CreateAmenityBookingRangeDto, UpdateBookingStatusDto } from './dto/amenity-booking.dto';
 import { Amenity } from '../database/entities/amenity.entity';
 import { AmenityBooking } from '../database/entities/amenity-booking.entity';
 import { FileService } from '../files/file.service';
@@ -115,6 +115,15 @@ export class AmenitiesController {
       throw new ForbiddenException('Booking access denied');
     }
     return this.amenitiesService.createBooking(dto, req.orgContext, req.user.id, membership.role.name === 'RESIDENT');
+  }
+
+  @Post('bookings/range')
+  @RequirePermission('amenity:read')
+  @RequireOrganizationId()
+  async createBookingRange(@Request() req: any, @Body() dto: CreateAmenityBookingRangeDto): Promise<AmenityBooking[]> {
+    const membership = await this.authorizationService.getUserRole(req.user.id, req.orgContext.organizationId);
+    if (!membership || !['RESIDENT', 'SOCIETY_ADMIN', 'SUPER_ADMIN'].includes(membership.role.name)) throw new ForbiddenException('Booking access denied');
+    return this.amenitiesService.createBookingRange(dto, req.orgContext, req.user.id, membership.role.name === 'RESIDENT');
   }
 
   @Patch('bookings/:id/status')

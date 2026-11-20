@@ -4,9 +4,14 @@ import {
   IsOptional,
   IsDateString,
   IsUUID,
+  IsBoolean,
 } from 'class-validator';
 
 export class PreApproveVisitorVisitDto {
+  @IsBoolean()
+  @IsOptional()
+  send_whatsapp?: boolean;
+
   @IsString()
   @IsNotEmpty()
   name: string;
@@ -22,6 +27,10 @@ export class PreApproveVisitorVisitDto {
   @IsDateString()
   @IsOptional()
   expected_entry_time?: string;
+
+  @IsDateString()
+  @IsOptional()
+  validity_end?: string;
 
   @IsUUID()
   @IsOptional()

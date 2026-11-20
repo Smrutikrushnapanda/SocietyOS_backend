@@ -70,41 +70,44 @@ export class VisitorApprovalService {
       );
     }
 
-    // Validate visitor_visit belongs to the target organization
-    const visitRepository = this.dataSource.getRepository(VisitorVisit);
-    const visitorVisit = await visitRepository.findOneBy({
-      id: createVisitorApprovalDto.visitor_visit_id,
-      organization_id: targetOrganizationId,
+    const visitorApproval = await this.dataSource.transaction(async manager => {
+      // Validate visitor_visit belongs to the target organization
+      const visitRepository = manager.getRepository(VisitorVisit);
+      const visitorVisit = await visitRepository.findOne({
+        where: { id: createVisitorApprovalDto.visitor_visit_id, organization_id: targetOrganizationId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!visitorVisit) {
+        throw new ForbiddenException('Visitor visit not found or access denied');
+      }
+
+      // Validate approval status
+      const validStatuses = ['PENDING', 'APPROVED', 'REJECTED'];
+      if (!validStatuses.includes(createVisitorApprovalDto.approval_status)) {
+        throw new ForbiddenException('Invalid approval status');
+      }
+
+      const visitorApproval = manager
+        .getRepository(VisitorApproval)
+        .create({
+          id: randomUUID(),
+          organization_id: targetOrganizationId,
+          visitor_visit_id: createVisitorApprovalDto.visitor_visit_id,
+          approval_status: createVisitorApprovalDto.approval_status as
+            'PENDING' | 'APPROVED' | 'REJECTED',
+          approver_id: createVisitorApprovalDto.approver_id,
+          approved_at: createVisitorApprovalDto.approved_at
+            ? new Date(createVisitorApprovalDto.approved_at)
+            : undefined,
+          rejected_at: createVisitorApprovalDto.rejected_at
+            ? new Date(createVisitorApprovalDto.rejected_at)
+            : undefined,
+        } as Partial<VisitorApproval>);
+
+      await manager.getRepository(VisitorApproval).save(visitorApproval);
+      return visitorApproval;
     });
-
-    if (!visitorVisit) {
-      throw new ForbiddenException('Visitor visit not found or access denied');
-    }
-
-    // Validate approval status
-    const validStatuses = ['PENDING', 'APPROVED', 'REJECTED'];
-    if (!validStatuses.includes(createVisitorApprovalDto.approval_status)) {
-      throw new ForbiddenException('Invalid approval status');
-    }
-
-    const visitorApproval = this.dataSource
-      .getRepository(VisitorApproval)
-      .create({
-        id: randomUUID(),
-        organization_id: targetOrganizationId,
-        visitor_visit_id: createVisitorApprovalDto.visitor_visit_id,
-        approval_status: createVisitorApprovalDto.approval_status as
-          'PENDING' | 'APPROVED' | 'REJECTED',
-        approver_id: createVisitorApprovalDto.approver_id,
-        approved_at: createVisitorApprovalDto.approved_at
-          ? new Date(createVisitorApprovalDto.approved_at)
-          : undefined,
-        rejected_at: createVisitorApprovalDto.rejected_at
-          ? new Date(createVisitorApprovalDto.rejected_at)
-          : undefined,
-      } as Partial<VisitorApproval>);
-
-    await this.dataSource.getRepository(VisitorApproval).save(visitorApproval);
     this.live?.publish(
       {
         id: visitorApproval.visitor_visit_id,
@@ -189,52 +192,65 @@ export class VisitorApprovalService {
           {} as any,
         ))) as any;
 
-    const visitorApproval = await this.dataSource
-      .getRepository(VisitorApproval)
-      .findOneBy({
-        id,
-        organization_id:
-          orgContext.isSuperAdmin && orgContext.targetOrganizationId
-            ? orgContext.targetOrganizationId
-            : orgContext.organization_id,
-      });
+    const { visitorApproval, oldValues } = await this.dataSource.transaction(async manager => {
+      let visitorApproval = await manager
+        .getRepository(VisitorApproval)
+        .findOneBy({
+          id,
+          organization_id:
+            orgContext.isSuperAdmin && orgContext.targetOrganizationId
+              ? orgContext.targetOrganizationId
+              : orgContext.organization_id,
+        });
 
-    if (!visitorApproval) {
-      throw new ForbiddenException(
-        'Visitor approval not found or access denied',
-      );
-    }
-
-    if (!orgContext.isSuperAdmin) {
-      if (visitorApproval.organization_id !== orgContext.organization_id) {
+      if (!visitorApproval) {
         throw new ForbiddenException(
-          'You can only update visitor approvals in your organization',
+          'Visitor approval not found or access denied',
         );
       }
-    }
 
-    const oldValues = toSnapshot(visitorApproval);
-    if (updateVisitorApprovalDto.approval_status) {
-      const validStatuses = ['PENDING', 'APPROVED', 'REJECTED'];
-      if (!validStatuses.includes(updateVisitorApprovalDto.approval_status)) {
-        throw new ForbiddenException('Invalid approval status');
+      if (!orgContext.isSuperAdmin) {
+        if (visitorApproval.organization_id !== orgContext.organization_id) {
+          throw new ForbiddenException(
+            'You can only update visitor approvals in your organization',
+          );
+        }
       }
-      visitorApproval.approval_status =
-        updateVisitorApprovalDto.approval_status as
-          'PENDING' | 'APPROVED' | 'REJECTED';
-    }
-    if (updateVisitorApprovalDto.approved_at !== undefined) {
-      visitorApproval.approved_at = updateVisitorApprovalDto.approved_at
-        ? new Date(updateVisitorApprovalDto.approved_at)
-        : null;
-    }
-    if (updateVisitorApprovalDto.rejected_at !== undefined) {
-      visitorApproval.rejected_at = updateVisitorApprovalDto.rejected_at
-        ? new Date(updateVisitorApprovalDto.rejected_at)
-        : null;
-    }
 
-    await this.dataSource.getRepository(VisitorApproval).save(visitorApproval);
+      const organizationId = visitorApproval.organization_id;
+      const parent = await manager.getRepository(VisitorVisit).findOne({
+        where: { id: visitorApproval.visitor_visit_id, organization_id: organizationId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!parent) throw new ForbiddenException('Visitor visit not found or access denied');
+      visitorApproval = await manager.getRepository(VisitorApproval).findOne({
+        where: { id, organization_id: organizationId }, lock: { mode: 'pessimistic_write' },
+      });
+      if (!visitorApproval) throw new ForbiddenException('Visitor approval not found or access denied');
+      const oldValues = toSnapshot(visitorApproval);
+      if (updateVisitorApprovalDto.approval_status) {
+        const validStatuses = ['PENDING', 'APPROVED', 'REJECTED'];
+        if (!validStatuses.includes(updateVisitorApprovalDto.approval_status)) {
+          throw new ForbiddenException('Invalid approval status');
+        }
+        visitorApproval.approval_status =
+          updateVisitorApprovalDto.approval_status as
+            'PENDING' | 'APPROVED' | 'REJECTED';
+      }
+      if (updateVisitorApprovalDto.approved_at !== undefined) {
+        visitorApproval.approved_at = updateVisitorApprovalDto.approved_at
+          ? new Date(updateVisitorApprovalDto.approved_at)
+          : null;
+      }
+      if (updateVisitorApprovalDto.rejected_at !== undefined) {
+        visitorApproval.rejected_at = updateVisitorApprovalDto.rejected_at
+          ? new Date(updateVisitorApprovalDto.rejected_at)
+          : null;
+      }
+
+      await manager.getRepository(VisitorApproval).save(visitorApproval);
+      return { visitorApproval, oldValues };
+    });
     this.live?.publish(
       {
         id: visitorApproval.visitor_visit_id,
@@ -265,35 +281,48 @@ export class VisitorApprovalService {
           {} as any,
         ))) as any;
 
-    const visitorApproval = await this.dataSource
-      .getRepository(VisitorApproval)
-      .findOneBy({
-        id,
-        organization_id:
-          orgContext.isSuperAdmin && orgContext.targetOrganizationId
-            ? orgContext.targetOrganizationId
-            : orgContext.organization_id,
-      });
+    const { visitorApproval, oldValues } = await this.dataSource.transaction(async manager => {
+      let visitorApproval = await manager
+        .getRepository(VisitorApproval)
+        .findOneBy({
+          id,
+          organization_id:
+            orgContext.isSuperAdmin && orgContext.targetOrganizationId
+              ? orgContext.targetOrganizationId
+              : orgContext.organization_id,
+        });
 
-    if (!visitorApproval) {
-      throw new ForbiddenException(
-        'Visitor approval not found or access denied',
-      );
-    }
-
-    if (!orgContext.isSuperAdmin) {
-      if (visitorApproval.organization_id !== orgContext.organization_id) {
+      if (!visitorApproval) {
         throw new ForbiddenException(
-          'You can only reject visitor approvals in your organization',
+          'Visitor approval not found or access denied',
         );
       }
-    }
 
-    const oldValues = toSnapshot(visitorApproval);
-    // Soft delete by marking as rejected
-    visitorApproval.approval_status = 'REJECTED' as const;
-    visitorApproval.rejected_at = new Date();
-    await this.dataSource.getRepository(VisitorApproval).save(visitorApproval);
+      if (!orgContext.isSuperAdmin) {
+        if (visitorApproval.organization_id !== orgContext.organization_id) {
+          throw new ForbiddenException(
+            'You can only reject visitor approvals in your organization',
+          );
+        }
+      }
+
+      const organizationId = visitorApproval.organization_id;
+      const parent = await manager.getRepository(VisitorVisit).findOne({
+        where: { id: visitorApproval.visitor_visit_id, organization_id: organizationId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!parent) throw new ForbiddenException('Visitor visit not found or access denied');
+      visitorApproval = await manager.getRepository(VisitorApproval).findOne({
+        where: { id, organization_id: organizationId }, lock: { mode: 'pessimistic_write' },
+      });
+      if (!visitorApproval) throw new ForbiddenException('Visitor approval not found or access denied');
+      const oldValues = toSnapshot(visitorApproval);
+      // Soft delete by marking as rejected
+      visitorApproval.approval_status = 'REJECTED' as const;
+      visitorApproval.rejected_at = new Date();
+      await manager.getRepository(VisitorApproval).save(visitorApproval);
+      return { visitorApproval, oldValues };
+    });
     this.live?.publish(
       {
         id: visitorApproval.visitor_visit_id,

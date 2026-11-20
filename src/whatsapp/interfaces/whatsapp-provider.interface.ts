@@ -28,6 +28,7 @@ export interface WhatsAppHealthResult {
 }
 
 export interface IWhatsAppProvider {
+  resolvePhoneNumber?(chatId: string): Promise<string | null>;
   sendMessage(to: string, text: string): Promise<SendWhatsAppMessageResult>;
   sendImage?(
     to: string,

@@ -2,6 +2,7 @@ import { ResidentPageDto } from '../common/resident-page';
 import { Query as FeedQuery } from '@nestjs/common';
 import {
   Controller,
+  Header,
   Post,
   Get,
   Param,
@@ -21,6 +22,7 @@ import { VisitorVisit } from '../database/entities/visitor-visit.entity';
 import { CreateVisitorVisitDto } from './dto/create-visitor-visit.dto';
 import { UpdateVisitorVisitDto } from './dto/update-visitor-visit.dto';
 import { PreApproveVisitorVisitDto } from './dto/pre-approve-visitor-visit.dto';
+import { ValidateVisitorPassDto } from './dto/validate-visitor-pass.dto';
 import { DecideMyVisitorVisitDto } from './dto/decide-my-visitor-visit.dto';
 import { AuthGuard } from '../auth/guards/auth.guard';
 import { OrganizationGuard } from '../organization/organization.guard';
@@ -64,6 +66,15 @@ export class VisitorVisitController {
       },
       req.orgContext,
     );
+  }
+
+  @Post('validate-pass')
+  @Header('Cache-Control', 'no-store')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('visitor:read')
+  @RequireOrganizationId()
+  validatePass(@Request() req: any, @Body() dto: ValidateVisitorPassDto) {
+    return this.visitorVisitService.validatePass(dto.token, req.orgContext);
   }
 
   @Get('my/page')
@@ -128,6 +139,7 @@ export class VisitorVisitController {
   }
 
   @Get(':id/pass')
+  @Header('Cache-Control', 'no-store')
   @ApiResponse({ status: HttpStatus.OK })
   @RequirePermission('visitor:my')
   @RequireOrganizationId()

@@ -3,8 +3,13 @@ import {
   Injectable,
   ForbiddenException,
   NotFoundException,
+  ConflictException,
+  Inject,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { DataSource, In } from 'typeorm';
+import { Redis } from 'ioredis';
 import { randomUUID } from 'crypto';
 import { StaffMember } from '../database/entities/staff-member.entity';
 import { GuardShift } from '../database/entities/guard-shift.entity';
@@ -12,6 +17,9 @@ import { DutyRota } from '../database/entities/duty-rota.entity';
 import { User } from '../database/entities/user.entity';
 import { UserRole } from '../database/entities/user-role.entity';
 import { Role } from '../database/entities/role.entity';
+import { canonicalPhone, changeUserPhone, findPhoneUser, rethrowPhoneConflict } from '../auth/phone-identity';
+import { AuthSessions } from '../auth/auth-sessions';
+import { removeUnusedUser } from '../auth/remove-unused-user';
 import {
   AssignStaffRoleDto,
   CreateStaffDto,
@@ -55,7 +63,8 @@ export interface AssignableStaffRole {
 
 @Injectable()
 export class StaffService {
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(private readonly dataSource: DataSource,
+    @Optional() @Inject('REDIS_CLIENT') private readonly redis?: Redis) {}
 
   private resolveOrgId(orgContext: any): string {
     const orgId =
@@ -201,30 +210,7 @@ export class StaffService {
    */
   private async findUserByPhone(phone: string): Promise<User | null> {
     if (!phone || phone.trim().length === 0) return null;
-
-    const cleanDigits = phone.replace(/\D/g, '');
-    if (cleanDigits.length === 0) return null;
-
-    const candidateNumbers = Array.from(
-      new Set(
-        [
-          phone.trim(),
-          cleanDigits,
-          cleanDigits.length === 10 ? `+91${cleanDigits}` : null,
-          cleanDigits.length === 10 ? `91${cleanDigits}` : null,
-          cleanDigits.startsWith('91') && cleanDigits.length === 12
-            ? cleanDigits.slice(2)
-            : null,
-        ].filter(Boolean),
-      ),
-    ) as string[];
-
-    const userRepo = this.dataSource.getRepository(User);
-    for (const num of candidateNumbers) {
-      const user = await userRepo.findOneBy({ mobileNumber: num });
-      if (user) return user;
-    }
-    return null;
+    return findPhoneUser(this.dataSource.getRepository(User), phone);
   }
 
   /**
@@ -243,10 +229,10 @@ export class StaffService {
     if (cleanDigits.length === 0) return null;
 
     const userRepo = this.dataSource.getRepository(User);
-    const canonicalPhone = cleanDigits.length === 10 ? cleanDigits : phone.trim();
+    const mobileNumber = canonicalPhone(phone);
     const user = userRepo.create({
       id: randomUUID(),
-      mobileNumber: canonicalPhone,
+      mobileNumber,
       isAuthenticated: false,
       createdAt: new Date(),
       updatedAt: new Date(),
@@ -450,23 +436,26 @@ export class StaffService {
     if (dto.address !== undefined) staff.address = dto.address;
     if (dto.date_of_joining !== undefined) staff.date_of_joining = dto.date_of_joining;
 
-    // Editing the designation never changes app access. The linked identity is
-    // reconciled on every save so the roster stays honest: after a number
-    // changes, the previous number's identity (e.g. an admin who once shared
-    // this number) must not keep reporting SOCIETY_ADMIN. This only resolves an
-    // existing auth user — no user is created and no role is ever granted here.
-    if (dto.phone !== undefined) staff.phone = dto.phone;
-
-    if (dto.user_id !== undefined) {
-      staff.user_id = dto.user_id;
-    } else {
-      const linked = await this.findUserByPhone(staff.phone);
-      const resolvedId = linked ? linked.id : null;
-      if (resolvedId !== staff.user_id) staff.user_id = resolvedId;
+    if (dto.user_id !== undefined && dto.user_id !== staff.user_id) {
+      throw new BadRequestException('Use Assign App Role to link a staff login account');
     }
-
-    staff.updated_at = new Date();
-    return repo.save(staff);
+    try {
+      return await this.dataSource.transaction(async manager => {
+        const transactionalStaff = manager.getRepository(StaffMember);
+        if (dto.phone !== undefined && staff.user_id) {
+          await changeUserPhone(manager, staff.user_id, dto.phone, staff.phone);
+        }
+        const current = await transactionalStaff.findOne({ where: { id, organization_id: orgId }, lock: { mode: 'pessimistic_write' } });
+        if (!current || current.user_id !== staff.user_id || current.phone !== staff.phone) {
+          throw new ConflictException('Staff member changed. Reload and try again.');
+        }
+        if (dto.phone !== undefined) {
+          staff.phone = canonicalPhone(dto.phone);
+        }
+        staff.updated_at = new Date();
+        return transactionalStaff.save(staff);
+      });
+    } catch (error) { rethrowPhoneConflict(error); }
   }
 
   async onboardGuard(
@@ -569,15 +558,44 @@ export class StaffService {
 
   async deleteStaff(id: string, orgContext: any): Promise<{ deleted: boolean }> {
     const orgId = this.resolveOrgId(orgContext);
-    const repo = this.dataSource.getRepository(StaffMember);
-
-    const staff = await repo.findOne({ where: { id, organization_id: orgId } });
-    if (!staff) {
-      throw new NotFoundException('Staff member not found or access denied');
-    }
-
-    await repo.remove(staff);
-    return { deleted: true };
+    return this.dataSource.transaction(async manager => {
+      const repo = manager.getRepository(StaffMember);
+      const original = await repo.findOne({ where: { id, organization_id: orgId } });
+      if (!original) throw new NotFoundException('Staff member not found or access denied');
+      const users = manager.getRepository(User);
+      let user: User | null = null;
+      if (original.user_id) {
+        user = await users.findOne({ where: { id: original.user_id }, lock: { mode: 'pessimistic_write' } });
+      } else {
+        // Older phone edits could leave an unlinked roster row and a GUARD membership.
+        let validPhone = false;
+        try { canonicalPhone(original.phone); validPhone = true; } catch {}
+        if (validPhone) {
+          const identity = await findPhoneUser(users, original.phone);
+          if (identity) user = await users.findOne({ where: { id: identity.id }, lock: { mode: 'pessimistic_write' } });
+        }
+      }
+      const staff = await repo.findOne({ where: { id, organization_id: orgId }, lock: { mode: 'pessimistic_write' } });
+      if (!staff || staff.user_id !== original.user_id || staff.phone !== original.phone) {
+        throw new ConflictException('Staff member changed. Reload and try again.');
+      }
+      await repo.remove(staff);
+      if (!user || await repo.existsBy({ user_id: user.id, organization_id: orgId })) return { deleted: true };
+      const memberships = manager.getRepository(UserRole);
+      const membership = await memberships.findOne({ where: { userId: user.id, organization_id: orgId }, lock: { mode: 'pessimistic_write' } });
+      if (!membership) return { deleted: true };
+      const role = await manager.getRepository(Role).findOneBy({ id: membership.roleId });
+      if (role?.name !== 'GUARD') return { deleted: true };
+      await memberships.delete({ userId: user.id, organization_id: orgId, roleId: membership.roleId });
+      if (!await memberships.existsBy({ userId: user.id })) {
+        if (!this.redis) throw new ServiceUnavailableException('Session revocation unavailable. Retry deletion shortly.');
+        await new AuthSessions(this.redis).revokeAll(user.id);
+        if (!await removeUnusedUser(manager, user.id)) {
+          await users.update({ id: user.id }, { passwordHash: null, isAuthenticated: false, updatedAt: new Date() });
+        }
+      }
+      return { deleted: true };
+    });
   }
 
   // --- SHIFTS ---

@@ -1,7 +1,7 @@
 import { VisitorLiveEvents } from './live/visitor-live.events';
 import { randomUUID } from 'crypto';
-import { Injectable, ForbiddenException, Optional } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { Injectable, ForbiddenException, BadRequestException, Optional } from '@nestjs/common';
+import { DataSource, EntityManager } from 'typeorm';
 import { VisitorPass } from '../database/entities/visitor-pass.entity';
 import { Visitor } from '../database/entities/visitor.entity';
 import { VisitorVisit } from '../database/entities/visitor-visit.entity';
@@ -326,7 +326,16 @@ export class VisitorPassService {
     visitId: string,
     passedOrgContext?: any,
     issuerName?: string,
+    requestedValidityEnd?: Date,
+    transactionManager?: EntityManager,
+    afterCommit: Array<() => Promise<void>> = [],
   ): Promise<VisitorPass> {
+    if (!transactionManager) {
+      const effects: Array<() => Promise<void>> = [];
+      const pass = await this.dataSource.transaction(manager => this.ensureVisitorPassForVisit(visitId, passedOrgContext, issuerName, requestedValidityEnd, manager, effects));
+      for (const effect of effects) await effect();
+      return pass;
+    }
     const orgContext =
       (passedOrgContext ??
         (await this.organizationContextService.getCurrentOrganization(
@@ -341,26 +350,26 @@ export class VisitorPassService {
       throw new ForbiddenException('Organization context is required');
     }
 
-    const visit = await this.dataSource.getRepository(VisitorVisit).findOne({
+    const visit = await transactionManager.getRepository(VisitorVisit).findOne({
       where: {
         id: visitId,
         organization_id: targetOrganizationId,
       },
-      relations: { visitor: true, host_resident: true },
+      lock: { mode: 'pessimistic_write' },
     });
 
     if (!visit) {
       throw new ForbiddenException('Visitor visit not found or access denied');
     }
 
-    if (visit.visit_status !== 'CONFIRMED' && visit.visit_status !== 'PENDING') {
+    if (visit.visit_status !== 'CONFIRMED' || visit.actual_entry_time) {
       throw new ForbiddenException(
         `Cannot issue pass for visit with status ${visit.visit_status}`,
       );
     }
 
     // Check if an existing pass already exists for this visit
-    const passRepo = this.dataSource.getRepository(VisitorPass);
+    const passRepo = transactionManager.getRepository(VisitorPass);
     let existingPass = await passRepo.findOne({
       where: {
         visitor_visit_id: visit.id,
@@ -376,7 +385,10 @@ export class VisitorPassService {
     const validityStart = visit.expected_entry_time
       ? new Date(visit.expected_entry_time)
       : new Date();
-    const validityEnd = new Date(validityStart.getTime() + 24 * 60 * 60 * 1000);
+    const validityEnd = requestedValidityEnd ?? new Date(validityStart.getTime() + 24 * 60 * 60 * 1000);
+    if (!Number.isFinite(validityStart.getTime()) || !Number.isFinite(validityEnd.getTime()) || validityEnd <= validityStart) {
+      throw new BadRequestException('Pass end must be after its start');
+    }
 
     const { randomUUID } = await import('crypto');
     const newPass = passRepo.create({
@@ -390,8 +402,8 @@ export class VisitorPassService {
       validity_end: validityEnd,
     } as Partial<VisitorPass>);
 
-    try {
-      await passRepo.save(newPass);
+    await passRepo.save(newPass);
+    afterCommit.push(async () => {
       await this.publishPassChange(newPass);
       this.emitAudit(
         AuditAction.CREATE,
@@ -401,19 +413,7 @@ export class VisitorPassService {
         toSnapshot(newPass),
         { orgContext, entityOrganizationId: newPass.organization_id },
       );
-      return newPass;
-    } catch (err: any) {
-      // In case of concurrent creation race, fetch existing
-      const racePass = await passRepo.findOne({
-        where: {
-          visitor_visit_id: visit.id,
-          organization_id: targetOrganizationId,
-        },
-      });
-      if (racePass) {
-        return racePass;
-      }
-      throw err;
-    }
+    });
+    return newPass;
   }
 }

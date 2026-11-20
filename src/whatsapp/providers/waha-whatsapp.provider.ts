@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { isPublicHttpsUrl } from '../../config/url-validation';
 import {
   IWhatsAppProvider,
   SendWhatsAppMessageResult,
@@ -12,15 +13,25 @@ export class WahaWhatsAppProvider implements IWhatsAppProvider {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly sessionName: string;
+  private readonly configurationError?: string;
   private readonly requestTimeoutMs = 30000;
   private readonly maxRetries = 2;
 
   constructor() {
-    this.baseUrl = (
+    const rawUrl = (
       process.env.WAHA_BASE_URL ||
       process.env.WHATSAPP_BASE_URL ||
-      'http://127.0.0.1:3001'
-    ).replace(/\/+$/, '');
+      ''
+    ).trim().replace(/\/+$/, '');
+    const isProduction = (process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+    if (isProduction) {
+      if (!isPublicHttpsUrl(rawUrl)) {
+        this.configurationError = 'WAHA_BASE_URL must be configured as a public HTTPS URL in production.';
+      }
+      this.baseUrl = rawUrl;
+    } else {
+      this.baseUrl = rawUrl || 'http://127.0.0.1:3001';
+    }
     this.apiKey =
       process.env.WAHA_API_KEY || process.env.WHATSAPP_API_KEY || '';
     this.sessionName =
@@ -38,6 +49,7 @@ export class WahaWhatsAppProvider implements IWhatsAppProvider {
   }
 
   private normalizeChatId(rawPhone: string): string {
+    if (/^\d+@(c\.us|lid)$/.test(rawPhone)) return rawPhone;
     const digits = rawPhone.replace(/\D/g, '');
     if (digits.length === 10) {
       return `91${digits}@c.us`;
@@ -49,6 +61,19 @@ export class WahaWhatsAppProvider implements IWhatsAppProvider {
       return rawPhone;
     }
     return `${digits}@c.us`;
+  }
+
+  async resolvePhoneNumber(chatId: string): Promise<string | null> {
+    if (/^\d{10,15}@c\.us$/.test(chatId)) return chatId.split('@')[0];
+    if (this.configurationError || !/^\d{5,20}@lid$/.test(chatId)) return null;
+    try {
+      const response = await fetch(`${this.baseUrl}/api/${encodeURIComponent(this.sessionName)}/lids/${encodeURIComponent(chatId)}`, {
+        headers: this.apiKey ? { 'X-Api-Key': this.apiKey } : {}, signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) { await response.body?.cancel(); return null; }
+      const data = await response.json() as { lid?: string; pn?: string };
+      return data.lid === chatId && typeof data.pn === 'string' && /^\d{10,15}@c\.us$/.test(data.pn) ? data.pn.split('@')[0] : null;
+    } catch { return null; }
   }
 
   async sendMessage(to: string, text: string): Promise<SendWhatsAppMessageResult> {
@@ -96,7 +121,7 @@ export class WahaWhatsAppProvider implements IWhatsAppProvider {
             await new Promise((res) => setTimeout(res, 300 * attempt));
             continue;
           }
-          this.logger.warn(`WAHA message send failed HTTP ${status}: ${errorMsg}`);
+          this.logger.warn(`WAHA message send failed HTTP ${status}`);
           return {
             success: false,
             error: errorMsg,
@@ -143,9 +168,9 @@ export class WahaWhatsAppProvider implements IWhatsAppProvider {
     const payload = {
       chatId,
       session: this.sessionName,
-      file: {
-        url: imageUrl,
-      },
+      file: imageUrl.startsWith('data:image/png;base64,')
+        ? { mimetype: 'image/png', filename: 'guest-pass.png', data: imageUrl.slice('data:image/png;base64,'.length) }
+        : { url: imageUrl },
       caption: caption || '',
     };
 
@@ -179,7 +204,7 @@ export class WahaWhatsAppProvider implements IWhatsAppProvider {
             await new Promise((res) => setTimeout(res, 300 * attempt));
             continue;
           }
-          this.logger.warn(`WAHA sendImage failed HTTP ${status}: ${errorMsg}`);
+          this.logger.warn(`WAHA sendImage failed HTTP ${status}`);
           return {
             success: false,
             error: errorMsg,
@@ -214,6 +239,15 @@ export class WahaWhatsAppProvider implements IWhatsAppProvider {
 
   async checkHealth(): Promise<WhatsAppHealthResult> {
     const now = new Date();
+    if (this.configurationError) {
+      return {
+        status: 'FAILED',
+        provider: 'waha',
+        session: this.sessionName,
+        details: { error: this.configurationError },
+        lastChecked: now,
+      };
+    }
     try {
       const url = `${this.baseUrl}/api/sessions/${encodeURIComponent(this.sessionName)}`;
       const response = await fetch(url, {

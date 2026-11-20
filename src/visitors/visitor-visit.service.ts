@@ -14,6 +14,8 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { DataSource } from 'typeorm';
+import { isUUID } from 'class-validator';
+import QRCode from 'qrcode';
 import { VisitorVisit } from '../database/entities/visitor-visit.entity';
 import { Visitor } from '../database/entities/visitor.entity';
 import { Resident } from '../database/entities/resident.entity';
@@ -102,9 +104,22 @@ export class VisitorVisitService {
   }
 
   async findMyPage(userId: string, context: any, query: ResidentPageDto) {
-    if (!['all', 'active', 'requested', 'approved', 'checked-in', 'checked-out', 'denied'].includes(query.tab ?? 'all')) throw new FeedBadRequestException('Invalid visitor tab');
+    if (!['all', 'active', 'gate-approvals', 'requested', 'approved', 'checked-in', 'checked-out', 'denied'].includes(query.tab ?? 'all')) throw new FeedBadRequestException('Invalid visitor tab');
+    const now = new Date();
+    const dayStart = query.dayStart ? new Date(query.dayStart) : new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const dayEnd = query.dayEnd ? new Date(query.dayEnd) : new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    if (query.tab === 'gate-approvals' && !(dayStart <= now && now < dayEnd && dayEnd.getTime() - dayStart.getTime() <= 25 * 3600000)) {
+      throw new FeedBadRequestException('Gate approvals require the current local day');
+    }
     return residentPage(this.dataSource, VisitorVisit, userId, context, query, 'host_resident_id', 'createdAt', qb => {
       qb.leftJoinAndSelect('record.visitor', 'visitor');
+      if (query.tab === 'gate-approvals') {
+        qb.leftJoinAndMapOne('record.pass', VisitorPass, 'pass', 'pass.visitor_visit_id = record.id AND pass.organization_id = record.organization_id')
+          .andWhere('record.visit_status IN (:...statuses) AND record.actual_entry_time IS NULL', { statuses: ['PENDING', 'CONFIRMED'] })
+          .andWhere(`((pass.id IS NOT NULL AND pass.pass_status = :passStatus AND pass.validity_start < :dayEnd AND pass.validity_end > :now)
+            OR (pass.id IS NULL AND COALESCE(record.expected_entry_time, record.createdAt) >= :dayStart AND COALESCE(record.expected_entry_time, record.createdAt) < :dayEnd))`,
+          { passStatus: 'ACTIVE', dayStart, dayEnd, now });
+      }
       if (query.tab === 'active') qb.andWhere('record.visit_status IN (:...statuses)', { statuses: ['PENDING', 'CONFIRMED'] });
       if (query.tab === 'requested' || query.tab === 'approved') qb.andWhere('record.visit_status = :status AND record.actual_entry_time IS NULL', { status: query.tab === 'requested' ? 'PENDING' : 'CONFIRMED' });
       if (query.tab === 'checked-in') qb.andWhere("record.actual_entry_time IS NOT NULL AND record.visit_status = 'CONFIRMED'");
@@ -256,6 +271,53 @@ export class VisitorVisitService {
     return visitorVisit;
   }
 
+  private passIdFromToken(token: string): string {
+    const id = token.trim().replace(/^SOC-PASS-/i, '');
+    if (!isUUID(id, '4')) throw new FeedBadRequestException('Invalid guest pass QR token');
+    return id.toLowerCase();
+  }
+
+  private assertPassActive(pass: VisitorPass, visit: VisitorVisit): void {
+    if (pass.organization_id !== visit.organization_id || pass.visitor_id !== visit.visitor_id || pass.visitor_visit_id !== visit.id) {
+      throw new ForbiddenException('Guest pass does not match this visit');
+    }
+    if (pass.pass_status !== 'ACTIVE') throw new ConflictException(`Guest pass is ${pass.pass_status.toLowerCase()}`);
+    const now = Date.now();
+    const start = new Date(pass.validity_start).getTime();
+    const end = new Date(pass.validity_end).getTime();
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) throw new ConflictException('Guest pass validity is invalid');
+    if (now < start) throw new ConflictException('Guest pass is not active yet');
+    if (now >= end) throw new ConflictException('Guest pass has expired');
+    if (visit.actual_entry_time) throw new ConflictException('Guest pass has already been used');
+    if (visit.visit_status !== 'CONFIRMED') throw new ConflictException('Guest visit is not approved or has been cancelled');
+  }
+
+  private assertApprovalsApproved(approvals: VisitorApproval[]): void {
+    if (approvals.some(approval => approval.approval_status !== 'APPROVED')) {
+      throw new ConflictException('Guest approval is pending or has been withdrawn');
+    }
+  }
+
+  async validatePass(token: string, orgContext: any) {
+    const organizationId = orgContext.isSuperAdmin ? orgContext.targetOrganizationId : (orgContext.organizationId ?? orgContext.organization_id);
+    if (!organizationId) throw new ForbiddenException('Organization context is required');
+    const pass = await this.dataSource.getRepository(VisitorPass).findOneBy({ id: this.passIdFromToken(token), organization_id: organizationId });
+    if (!pass || !pass.visitor_visit_id) throw new NotFoundException('Guest pass not found');
+    const visit = await this.dataSource.getRepository(VisitorVisit).findOneBy({ id: pass.visitor_visit_id, organization_id: organizationId });
+    if (!visit) throw new NotFoundException('Guest pass not found');
+    this.assertPassActive(pass, visit);
+    this.assertApprovalsApproved(await this.dataSource.getRepository(VisitorApproval).find({ where: { visitor_visit_id: visit.id, organization_id: organizationId } }));
+    const visitor = await this.dataSource.getRepository(Visitor).findOneBy({ id: visit.visitor_id, organization_id: organizationId, active: true });
+    const host = await this.dataSource.getRepository(Resident).findOne({ where: { id: visit.host_resident_id, organization_id: organizationId, isActive: true }, relations: { flat: true } });
+    if (!visitor || !host) throw new ConflictException('Guest or host is no longer active');
+    return {
+      passId: pass.id, passCode: pass.id.toUpperCase(), qrToken: `SOC-PASS-${pass.id}`, visitId: visit.id,
+      visitorName: visitor.name, visitorPhone: visitor.mobile, residentName: host.name || 'Resident',
+      flat: host.flat?.flat_identifier || 'Registered Unit', purpose: visit.visit_purpose || 'Guest Visit',
+      passStatus: pass.pass_status, status: visit.visit_status, validityStart: pass.validity_start, validityEnd: pass.validity_end,
+    };
+  }
+
   async update(
     id: string,
     updateVisitorVisitDto: {
@@ -263,6 +325,7 @@ export class VisitorVisitService {
       visit_purpose?: string;
       expected_entry_time?: Date;
       check_in?: boolean;
+      pass_token?: string;
       organization_id?: string;
     },
     passedOrgContext?: any,
@@ -292,21 +355,29 @@ export class VisitorVisitService {
 
         const oldValues = toSnapshot(visitorVisit);
         if (updateVisitorVisitDto.check_in) {
-          if (
-            ['COMPLETED', 'CANCELLED', 'EXPIRED'].includes(
-              visitorVisit.visit_status,
-            )
-          ) {
-            throw new ForbiddenException('Cannot check in a closed visit');
-          }
-          if (
-            updateVisitorVisitDto.visit_status &&
-            updateVisitorVisitDto.visit_status !== 'CONFIRMED'
-          ) {
+          if (visitorVisit.actual_entry_time) throw new ConflictException('Visitor has already checked in');
+          if (visitorVisit.visit_status !== 'CONFIRMED') throw new ConflictException('Only approved visits can check in');
+          if (updateVisitorVisitDto.visit_status && updateVisitorVisitDto.visit_status !== 'CONFIRMED') {
             throw new ForbiddenException('Invalid check-in status');
           }
-          visitorVisit.actual_entry_time =
-            visitorVisit.actual_entry_time || new Date();
+          const passes = await manager.getRepository(VisitorPass).find({
+            where: { visitor_visit_id: visitorVisit.id, organization_id: organizationId },
+            lock: { mode: 'pessimistic_write' },
+          });
+          const pass = updateVisitorVisitDto.pass_token
+            ? passes.find(candidate => candidate.id === this.passIdFromToken(updateVisitorVisitDto.pass_token!))
+            : passes[0];
+          if (updateVisitorVisitDto.pass_token && !pass) throw new NotFoundException('Guest pass not found for this visit');
+          if (passes.length > 1 && !updateVisitorVisitDto.pass_token) throw new ConflictException('Scan the guest pass to select its visit');
+          if (pass) this.assertPassActive(pass, visitorVisit);
+          this.assertApprovalsApproved(await manager.getRepository(VisitorApproval).find({
+            where: { visitor_visit_id: visitorVisit.id, organization_id: organizationId },
+            lock: { mode: 'pessimistic_write' },
+          }));
+          const visitor = await manager.getRepository(Visitor).findOneBy({ id: visitorVisit.visitor_id, organization_id: organizationId, active: true });
+          const host = await manager.getRepository(Resident).findOneBy({ id: visitorVisit.host_resident_id, organization_id: organizationId, isActive: true });
+          if (!visitor || !host) throw new ConflictException('Guest or host is no longer active');
+          visitorVisit.actual_entry_time = new Date();
           visitorVisit.visit_status = 'CONFIRMED';
         }
         if (updateVisitorVisitDto.visit_status) {
@@ -376,44 +447,24 @@ export class VisitorVisitService {
   }
 
   async remove(id: string, passedOrgContext?: any) {
-    const orgContext =
-      passedOrgContext ??
-      (await this.organizationContextService.getCurrentOrganization({} as any));
-
-    const visitorVisit = await this.dataSource
-      .getRepository(VisitorVisit)
-      .findOneBy({
-        id,
-        organization_id:
-          orgContext.isSuperAdmin && orgContext.targetOrganizationId
-            ? orgContext.targetOrganizationId
-            : orgContext.organization_id,
-      });
-
-    if (!visitorVisit) {
-      throw new ForbiddenException('Visitor visit not found or access denied');
-    }
-
-    if (!orgContext.isSuperAdmin) {
-      if (visitorVisit.organization_id !== orgContext.organization_id) {
-        throw new ForbiddenException(
-          'You can only cancel visitor visits in your organization',
-        );
-      }
-    }
-
-    const oldValues = toSnapshot(visitorVisit);
-    visitorVisit.visit_status = 'CANCELLED' as const;
-    await this.dataSource.getRepository(VisitorVisit).save(visitorVisit);
+    const orgContext = passedOrgContext ?? await this.organizationContextService.getCurrentOrganization({} as any);
+    const organizationId = orgContext.isSuperAdmin ? orgContext.targetOrganizationId : (orgContext.organizationId ?? orgContext.organization_id);
+    if (!organizationId) throw new ForbiddenException('Organization context is required');
+    const { visitorVisit, oldValues } = await this.dataSource.transaction(async manager => {
+      const repository = manager.getRepository(VisitorVisit);
+      const visitorVisit = await repository.findOne({ where: { id, organization_id: organizationId }, lock: { mode: 'pessimistic_write' } });
+      if (!visitorVisit) throw new ForbiddenException('Visitor visit not found or access denied');
+      const oldValues = toSnapshot(visitorVisit);
+      visitorVisit.visit_status = 'CANCELLED';
+      await repository.save(visitorVisit);
+      return { visitorVisit, oldValues };
+    });
     this.live?.publish(visitorVisit, 'visit.rejected');
     await recordAudit(this.auditService, {
-      ...resolveAuditContext({
-        orgContext,
-        entityOrganizationId: (visitorVisit as any).organization_id,
-      }),
+      ...resolveAuditContext({ orgContext, entityOrganizationId: visitorVisit.organization_id }),
       action: AuditAction.CANCEL,
       entity_type: AuditEntityType.VISITOR_VISIT,
-      entity_id: (visitorVisit as any).id ?? null,
+      entity_id: visitorVisit.id,
       old_values: oldValues,
       new_values: null,
       ...extractRequestMeta(undefined),
@@ -595,53 +646,76 @@ export class VisitorVisitService {
     const resident = await this.dataSource.getRepository(Resident).findOneBy({
       user_id: userId,
       organization_id: organizationId,
+      isActive: true,
     });
 
     if (!resident) {
       throw new NotFoundException('Resident record not found');
     }
 
-    let visitor: Visitor | null = null;
-    if (dto.visitor_id) {
-      visitor = await this.dataSource.getRepository(Visitor).findOneBy({
-        id: dto.visitor_id,
-        organization_id: organizationId,
-      });
-      if (!visitor) {
-        throw new NotFoundException('Visitor not found in this organization');
-      }
-    } else {
-      visitor = await this.dataSource.getRepository(Visitor).findOneBy({
-        organization_id: organizationId,
-        mobile: dto.mobile,
-      });
-      if (!visitor) {
-        visitor = this.dataSource.getRepository(Visitor).create({
-          id: randomUUID(),
-          organization_id: organizationId,
-          name: dto.name,
-          mobile: dto.mobile,
-          active: true,
-        });
-        await this.dataSource.getRepository(Visitor).save(visitor);
-      }
-    }
-
     const expectedEntryTime = dto.expected_entry_time
       ? new Date(dto.expected_entry_time)
       : undefined;
 
-    const visitorVisit = this.dataSource.getRepository(VisitorVisit).create({
-      id: randomUUID(),
-      organization_id: organizationId,
-      visitor_id: visitor.id,
-      host_resident_id: resident.id,
-      visit_status: 'CONFIRMED',
-      visit_purpose: dto.visit_purpose || 'Guest Visit',
-      expected_entry_time: expectedEntryTime,
-    } as Partial<VisitorVisit>);
+    if (expectedEntryTime && !Number.isFinite(expectedEntryTime.getTime())) throw new FeedBadRequestException('Pass start is invalid');
 
-    await this.dataSource.getRepository(VisitorVisit).save(visitorVisit);
+    const validityEnd = dto.validity_end ? new Date(dto.validity_end) : undefined;
+    if (validityEnd && (!Number.isFinite(validityEnd.getTime()) || validityEnd <= (expectedEntryTime ?? new Date()) || validityEnd <= new Date())) {
+      throw new FeedBadRequestException('Pass end must be after its start and in the future');
+    }
+
+    const passEffects: Array<() => Promise<void>> = [];
+    const visitorVisit = await this.dataSource.transaction(async manager => {
+      await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`guest:${organizationId}:${dto.mobile}`]);
+      let visitor: Visitor | null = null;
+      if (dto.visitor_id) {
+        visitor = await manager.getRepository(Visitor).findOneBy({
+          id: dto.visitor_id,
+          organization_id: organizationId,
+        });
+        if (!visitor) {
+          throw new NotFoundException('Visitor not found in this organization');
+        }
+      } else {
+        visitor = await manager.getRepository(Visitor).findOneBy({
+          organization_id: organizationId,
+          mobile: dto.mobile,
+        });
+        if (!visitor) {
+          visitor = manager.getRepository(Visitor).create({
+            id: randomUUID(),
+            organization_id: organizationId,
+            name: dto.name,
+            mobile: dto.mobile,
+            active: true,
+          });
+          await manager.getRepository(Visitor).save(visitor);
+        }
+      }
+
+      if (!visitor.active) throw new ConflictException('Guest is no longer active');
+
+      const visitorVisit = manager.getRepository(VisitorVisit).create({
+        id: randomUUID(),
+        organization_id: organizationId,
+        visitor_id: visitor.id,
+        host_resident_id: resident.id,
+        visit_status: 'CONFIRMED',
+        visit_purpose: dto.visit_purpose || 'Guest Visit',
+        expected_entry_time: expectedEntryTime,
+      } as Partial<VisitorVisit>);
+
+      await manager.getRepository(VisitorVisit).save(visitorVisit);
+      const approvalRepository = manager.getRepository(VisitorApproval);
+      await approvalRepository.save(approvalRepository.create({
+        id: randomUUID(), organization_id: organizationId, visitor_visit_id: visitorVisit.id,
+        approver_id: userId, approval_status: 'APPROVED', approved_at: new Date(),
+      }));
+      if (!this.visitorPassService) throw new ConflictException('Guest pass service is unavailable');
+      await this.visitorPassService.ensureVisitorPassForVisit(visitorVisit.id, orgContext, resident.name || 'Resident', validityEnd, manager, passEffects);
+      return visitorVisit;
+    });
+    for (const effect of passEffects) await effect();
     this.live?.publish(visitorVisit, 'visit.created');
     await recordAudit(this.auditService, {
       ...resolveAuditContext({
@@ -657,27 +731,17 @@ export class VisitorVisitService {
       ...extractRequestMeta(undefined),
     } as never);
 
-    // Auto-generate or ensure active digital pass for this approved visit
-    if (this.visitorPassService) {
-      try {
-        await this.visitorPassService.ensureVisitorPassForVisit(
-          visitorVisit.id,
-          orgContext,
-          dto.name || 'Resident',
-        );
-      } catch {
-        // Log or safely ignore pass generation failure during visit save
-      }
-    }
-
-    // Auto-send WhatsApp ticket just like login OTP
-    try {
-      await this.sendVisitPassWhatsApp(visitorVisit.id, userId, orgContext);
-    } catch {
-      // Non-blocking: continue even if WhatsApp delivery is queued or session needs scanning
+    if (dto.send_whatsapp) {
+      try { await this.sendVisitPassWhatsApp(visitorVisit.id, userId, orgContext); } catch { /* Pass remains available for manual sharing. */ }
     }
 
     return visitorVisit;
+  }
+
+  private assertPassActiveForSharing(pass: VisitorPass, visit: VisitorVisit): void {
+    if (pass.pass_status !== 'ACTIVE' || new Date(pass.validity_end).getTime() <= Date.now() || visit.actual_entry_time || visit.visit_status !== 'CONFIRMED') {
+      throw new ConflictException('Guest pass is expired, revoked, cancelled or already used');
+    }
   }
 
   async getVisitPass(visitId: string, userId: string, passedOrgContext?: any) {
@@ -757,13 +821,14 @@ export class VisitorVisitService {
     }
 
     if (
-      visit.visit_status !== 'CONFIRMED' &&
-      visit.visit_status !== 'PENDING'
+      visit.visit_status !== 'CONFIRMED' || visit.actual_entry_time
     ) {
       throw new ForbiddenException(
         `Digital pass is not available for visit with status ${visit.visit_status}`,
       );
     }
+
+    this.assertApprovalsApproved(await this.dataSource.getRepository(VisitorApproval).find({ where: { visitor_visit_id: visit.id, organization_id: organizationId } }));
 
     let pass: VisitorPass | null = null;
     if (this.visitorPassService) {
@@ -799,8 +864,10 @@ export class VisitorVisitService {
       }
     }
 
-    const passCode = pass.id.slice(0, 8).toUpperCase();
-    const qrToken = `SOC-PASS-${passCode}`;
+    this.assertPassActiveForSharing(pass, visit);
+    const passCode = pass.id.toUpperCase();
+    const qrToken = `SOC-PASS-${pass.id}`;
+    const qrImageData = await QRCode.toDataURL(qrToken, { width: 500, margin: 4, errorCorrectionLevel: 'M' });
     const flatIdentifier =
       resident.flat?.flat_identifier ||
       (resident.flat_id ? `Flat #${resident.flat_id}` : 'your registered flat');
@@ -809,6 +876,7 @@ export class VisitorVisitService {
       passId: pass.id,
       passCode,
       qrToken,
+      qrImageData,
       passStatus: pass.pass_status,
       validityStart: pass.validity_start,
       validityEnd: pass.validity_end,
@@ -901,8 +969,7 @@ export class VisitorVisitService {
     }
 
     if (
-      visit.visit_status !== 'CONFIRMED' &&
-      visit.visit_status !== 'PENDING'
+      visit.visit_status !== 'CONFIRMED' || visit.actual_entry_time
     ) {
       throw new ForbiddenException(
         `Cannot dispatch WhatsApp pass for visit with status ${visit.visit_status}`,
@@ -928,9 +995,7 @@ export class VisitorVisitService {
         : 'your registered flat';
     const societyName = orgContext.organizationName || 'SocietyOS Community';
 
-    const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=500x500&data=${encodeURIComponent(
-      passCode,
-    )}&color=0f4c81`;
+    const qrImageUrl = passInfo.qrImageData;
 
     const caption =
       `✨ *WELCOME TO ${societyName.toUpperCase()}!* ✨\n` +
@@ -940,7 +1005,7 @@ export class VisitorVisitService {
       `👋 Dear *${guestName}*,\n` +
       `You have been pre-approved for entry at *${societyName}* by *${hostName}* (${flatNo}).\n\n` +
       `🔑 *FastPass Code:* \`${passCode}\`\n` +
-      `📅 *Validity:* Active for 24 Hours\n` +
+      `📅 *Validity:* ${new Date(passInfo.validityStart).toISOString()} to ${new Date(passInfo.validityEnd).toISOString()}\n` +
       `🚪 *Authorized Gate:* Main Gate / All Society Gates\n\n` +
       `📌 *Instructions:* Show the attached QR code image or Pass Code to security at the gate scanner for instant entry.\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
@@ -950,6 +1015,8 @@ export class VisitorVisitService {
       success: false,
     };
     if (this.whatsAppService) {
+      const settings = await this.whatsAppService.getOrgSettings(organizationId);
+      if (!settings.isEnabled || !settings.notifyVisitor) return { success: false, error: 'Society WhatsApp visitor sharing is disabled', passCode, recipient: recipientMobile };
       const provider = this.whatsAppService.getProvider();
       if (typeof provider.sendImage === 'function') {
         sendResult = await provider.sendImage(
@@ -961,13 +1028,13 @@ export class VisitorVisitService {
           // Fallback to text message if sendImage failed
           sendResult = await provider.sendMessage(
             recipientMobile,
-            `${caption}\n\n📲 *QR Link:* ${qrImageUrl}`,
+            `${caption}\n\n*QR token:* ${passInfo.qrToken}`,
           );
         }
       } else {
         sendResult = await provider.sendMessage(
           recipientMobile,
-          `${caption}\n\n📲 *QR Link:* ${qrImageUrl}`,
+          `${caption}\n\n*QR token:* ${passInfo.qrToken}`,
         );
       }
     } else {

@@ -207,6 +207,8 @@ export class ComplaintService {
       resolvedFlatId = createDto.flat_id;
     }
 
+    if (!resolvedFlatId) throw new BadRequestException('Assign a flat to the resident before raising a facility ticket.');
+
     const complaint: Complaint = this.dataSource
       .getRepository(Complaint)
       .create({

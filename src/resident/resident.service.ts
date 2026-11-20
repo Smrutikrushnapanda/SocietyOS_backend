@@ -12,6 +12,8 @@ import { Resident } from '../database/entities/resident.entity';
 import { Flat } from '../database/entities/flat.entity';
 import { User } from '../database/entities/user.entity';
 import { Vehicle } from '../database/entities/vehicle.entity';
+import { canonicalPhone, changeUserPhone, findPhoneUser, rethrowPhoneConflict } from '../auth/phone-identity';
+import { StaffMember } from '../database/entities/staff-member.entity';
 import { OrganizationContextService } from '../organization/organization-context.service';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { AuditService } from '../audit/audit.service';
@@ -232,11 +234,11 @@ export class ResidentService {
       throw new ForbiddenException('Organization context is required');
     }
 
-    const mobileNumber = (dto.phone ?? '').trim();
+    const mobileNumber = canonicalPhone(dto.phone);
 
     // 1. Find or create the auth user for this phone number.
     const userRepo = this.getUserRepo();
-    let user = await userRepo.findOneBy({ mobileNumber } as any);
+    let user = await findPhoneUser(userRepo, mobileNumber);
     if (!user) {
       user = userRepo.create({
         id: randomUUID(),
@@ -651,34 +653,25 @@ export class ResidentService {
     if ((updateResidentDto as any).profile_photo_file_id !== undefined) resident.profile_photo_file_id = (updateResidentDto as any).profile_photo_file_id || null;
     if ((updateResidentDto as any).vehicle_details !== undefined) resident.vehicle_details = (updateResidentDto as any).vehicle_details || null;
 
-    // Mobile number is the resident's login identity and lives on the auth
-    // User (users.mobileNumber is unique). Update it here so "Edit Resident
-    // Profile" can correct a mistyped number. Surface a clear 409 on clash
-    // instead of a raw DB unique-violation, and only when it actually changes.
+    let saved: Resident;
     if (updateResidentDto.phone !== undefined) {
-      const nextMobile = (updateResidentDto.phone ?? '').trim();
-      const userRepo = this.getUserRepo();
-      const user = await userRepo.findOneBy({
-        id: resident.user_id,
-      } as any);
-      if (!user) {
-        throw new ForbiddenException('Resident user account not found');
-      }
-      if (nextMobile && nextMobile !== user.mobileNumber) {
-        const clash = await userRepo.findOneBy({
-          mobileNumber: nextMobile,
-        } as any);
-        if (clash && clash.id !== user.id) {
-          throw new ConflictException('This mobile number is already registered');
-        }
-        mobileChange = { from: user.mobileNumber, to: nextMobile };
-        user.mobileNumber = nextMobile;
-        user.updatedAt = new Date();
-        await userRepo.save(user);
-      }
+      try {
+        const result = await this.dataSource.transaction(async manager => {
+          const repository = manager.getRepository(Resident);
+          const current = await repository.findOne({ where: { id, organization_id: organizationId }, lock: { mode: 'pessimistic_write' } });
+          if (!current || current.user_id !== resident.user_id) throw new ConflictException('Resident changed. Reload and try again.');
+          const change = await changeUserPhone(manager, resident.user_id, updateResidentDto.phone!);
+          if (change) {
+            await manager.getRepository(StaffMember).update({ user_id: resident.user_id, organization_id: organizationId }, { phone: change.to, updated_at: new Date() });
+          }
+          return { saved: await repository.save(resident), mobileChange: change };
+        });
+        saved = result.saved;
+        mobileChange = result.mobileChange;
+      } catch (error) { rethrowPhoneConflict(error); }
+    } else {
+      saved = await this.getResidentRepo().save(resident);
     }
-
-    const saved = await this.getResidentRepo().save(resident);
 
     if (updateResidentDto.vehicle_details && updateResidentDto.vehicle_details.length > 0) {
       await this.syncResidentVehicles(
