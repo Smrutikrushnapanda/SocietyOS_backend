@@ -1,6 +1,6 @@
 import { UnauthorizedException, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, createHmac, randomBytes, randomUUID } from 'crypto';
-import { Redis } from 'ioredis';
+import type { Redis } from 'ioredis';
 
 export const ADMIN_INACTIVITY_SECONDS = 7 * 24 * 60 * 60;
 export const RESIDENT_GUARD_INACTIVITY_SECONDS = 90 * 24 * 60 * 60;
@@ -12,7 +12,7 @@ export const INACTIVITY_SECONDS = ADMIN_INACTIVITY_SECONDS;
  * portal fall back to the non-admin policy.
  */
 export function inactivitySecondsFor(portal?: string): number {
-  return String(portal || '').toLowerCase() === 'admin'
+  return ['admin', 'super-admin'].includes(String(portal || '').toLowerCase())
     ? ADMIN_INACTIVITY_SECONDS
     : RESIDENT_GUARD_INACTIVITY_SECONDS;
 }
@@ -71,6 +71,12 @@ return cjson.encode(s)
 
 export class AuthSessions {
   constructor(private readonly redis: Redis) {}
+
+  private async read(key: string): Promise<string | null> {
+    try { return await this.redis.get(key); }
+    catch { throw new ServiceUnavailableException('Session verification unavailable. Retry when connected.'); }
+  }
+
   private async run(action: string, id: string, userId = '', tokenHash = '', nextHash = '', secondKey = 'auth:unused', ttl = INACTIVITY_SECONDS): Promise<AuthSession> {
     let result: unknown;
     try { result = await this.redis.eval(script, 2, prefix + id, secondKey, action, ttl, id, userId, tokenHash, nextHash); }
@@ -86,11 +92,11 @@ export class AuthSessions {
   }
   async lookup(token: string): Promise<{ id: string; userId: string; legacy: boolean }> {
     if (typeof token !== 'string' || !/^(?:[a-f0-9-]{36}\.)?[a-f0-9]{64}$/.test(token)) throw new UnauthorizedException('Invalid refresh token');
-    const value = await this.redis.get(`refresh:${hash(token)}`) || (token.includes('.') ? await this.redis.get(`auth:used:${hash(token)}`) : null);
+    const value = await this.read(`refresh:${hash(token)}`) || (token.includes('.') ? await this.read(`auth:used:${hash(token)}`) : null);
     if (!value) throw new UnauthorizedException('Invalid refresh token');
     const id = token.includes('.') ? token.split('.')[0] : randomUUID();
     if (!token.includes('.')) return { id, userId: value, legacy: true };
-    const raw = await this.redis.get(prefix + id);
+    const raw = await this.read(prefix + id);
     if (!raw) throw new UnauthorizedException('Session expired or revoked');
     const session = JSON.parse(raw) as AuthSession;
     if (value !== id) throw new UnauthorizedException('Invalid refresh token');
@@ -111,7 +117,7 @@ export class AuthSessions {
     if (!token) return;
     if (!token.includes('.')) {
       const tokenHash = hash(token);
-      const userId = await this.redis.get(`refresh:${tokenHash}`);
+      const userId = await this.read(`refresh:${tokenHash}`);
       await this.redis.del(`refresh:${tokenHash}`);
       if (userId) await this.redis.srem(`user:sessions:${userId}`, tokenHash);
       return;

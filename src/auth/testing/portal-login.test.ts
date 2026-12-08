@@ -13,6 +13,7 @@ import { User } from '../../database/entities/user.entity';
 import { Organization } from '../../database/entities/organization.entity';
 import { Resident } from '../../database/entities/resident.entity';
 import { StaffMember } from '../../database/entities/staff-member.entity';
+import { indiaToday } from '../../organization/service-validity';
 
 const password = 'Portal-login-test-123';
 const passwordHash = hashPassword(password);
@@ -21,7 +22,7 @@ const roles = ['SOCIETY_ADMIN', 'RESIDENT', 'GUARD', 'SUPER_ADMIN'];
 
 function fixture(role: string) {
   const user = { id: 'portal-user', mobileNumber: '9000000000', passwordHash };
-  const state = { role, organizationActive: true, profileActive: true, profileExists: true, updates: 0, sessions: 0, rotations: 0, cookies: 0 };
+  const state = { role, organizationActive: true, serviceEndDate: null as string | null, profileActive: true, profileExists: true, updates: 0, sessions: 0, rotations: 0, cookies: 0 };
   const values = new Map<string, string>();
   const redis = {
     get: async (key: string) => values.get(key) ?? null,
@@ -48,7 +49,7 @@ function fixture(role: string) {
         findOneBy: async (where: Partial<User>) => (!where.id || where.id === user.id) && (!where.mobileNumber || where.mobileNumber === user.mobileNumber) ? user : null,
         update: async () => { state.updates++; },
       };
-      if (entity === Organization) return { findOneBy: async () => state.organizationActive ? {} : null };
+      if (entity === Organization) return { findOneBy: async () => state.organizationActive ? { serviceEndDate: state.serviceEndDate } : null };
       if (entity === Resident) return { findOneBy: async () => state.profileExists && state.profileActive ? {} : null };
       if (entity === StaffMember) return { findOneBy: async () => state.profileExists ? { status: state.profileActive ? 'Active' : 'Inactive' } : null };
       throw new Error('Unexpected repository');
@@ -65,7 +66,7 @@ function fixture(role: string) {
 
 for (const role of roles) {
   for (const portal of portals) {
-    const allowed = portal === 'admin' ? ['SOCIETY_ADMIN', 'SUPER_ADMIN'].includes(role) : role === portal.toUpperCase();
+    const allowed = portal === 'admin' ? role === 'SOCIETY_ADMIN' : role === portal.toUpperCase();
     for (const method of ['password', 'otp']) {
       test(`${method}: ${role} ${allowed ? 'can' : 'cannot'} sign in to ${portal}`, async () => {
         const f = fixture(role);
@@ -137,3 +138,19 @@ test('incorrect password stays rejected before portal membership checks', async 
   await assert.rejects(f.service.loginWithPassword(f.user.mobileNumber, 'incorrect', 'admin'), /Invalid mobile number or password/);
   assert.equal(f.state.sessions, 0);
 });
+
+for (const role of ['SOCIETY_ADMIN', 'RESIDENT', 'GUARD']) {
+  test(`${role}: service expiry denies a new session and an existing session refresh`, async () => {
+    const f = fixture(role);
+    const portal = role === 'SOCIETY_ADMIN' ? 'admin' : role.toLowerCase();
+    f.state.serviceEndDate = indiaToday();
+    const session = await f.service.loginWithPassword(f.user.mobileNumber, password, portal);
+    assert.ok(session.accessToken);
+    // The final valid IST date is inclusive. Earlier dates are expired.
+    f.state.serviceEndDate = '2000-01-01';
+    await assert.rejects(f.service.loginWithPassword(f.user.mobileNumber, password, portal), /service has expired/);
+    await assert.rejects(f.service.refreshToken(session.refreshToken, 'rotation', portal), /service has expired/);
+    assert.equal(f.state.sessions, 1);
+    assert.equal(f.state.rotations, 0);
+  });
+}

@@ -247,6 +247,13 @@ export class VisitorVisitService {
       orgId: organizationId,
     });
 
+    // Include just the destination needed by the guard, not the resident's
+    // private contact/profile information. Join within the active society.
+    query.leftJoin('visitor_visit.host_resident', 'host', 'host.organization_id = :orgId')
+      .leftJoin('host.flat', 'host_flat', 'host_flat.organization_id = :orgId')
+      .leftJoin('host_flat.building', 'host_building', 'host_building.organization_id = :orgId')
+      .addSelect(['host.id', 'host_flat.id', 'host_flat.flat_identifier', 'host_building.id', 'host_building.name']);
+
     return query.getMany();
   }
 
@@ -298,6 +305,16 @@ export class VisitorVisitService {
     }
   }
 
+  private normalizeVehiclePlate(value?: string | null): string | null {
+    const plate = (value ?? '').replace(/[\s-]/g, '').toUpperCase();
+    if (!plate) return null;
+    if (!/^[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{4}$/.test(plate) &&
+        !/^[0-9]{2}BH[0-9]{4}[A-Z]{1,2}$/.test(plate)) {
+      throw new FeedBadRequestException('Invalid vehicle registration number. Example: OD02AB1234.');
+    }
+    return plate;
+  }
+
   async validatePass(token: string, orgContext: any) {
     const organizationId = orgContext.isSuperAdmin ? orgContext.targetOrganizationId : (orgContext.organizationId ?? orgContext.organization_id);
     if (!organizationId) throw new ForbiddenException('Organization context is required');
@@ -308,12 +325,20 @@ export class VisitorVisitService {
     this.assertPassActive(pass, visit);
     this.assertApprovalsApproved(await this.dataSource.getRepository(VisitorApproval).find({ where: { visitor_visit_id: visit.id, organization_id: organizationId } }));
     const visitor = await this.dataSource.getRepository(Visitor).findOneBy({ id: visit.visitor_id, organization_id: organizationId, active: true });
-    const host = await this.dataSource.getRepository(Resident).findOne({ where: { id: visit.host_resident_id, organization_id: organizationId, isActive: true }, relations: { flat: true } });
+    const host = await this.dataSource.getRepository(Resident).findOne({
+      where: { id: visit.host_resident_id, organization_id: organizationId, isActive: true },
+      relations: { flat: { building: true } },
+    });
     if (!visitor || !host) throw new ConflictException('Guest or host is no longer active');
+    const flat = host.flat?.organization_id === organizationId ? host.flat : undefined;
+    const building = flat?.building && flat.building.organization_id === organizationId ? flat.building.name : null;
     return {
       passId: pass.id, passCode: pass.id.toUpperCase(), qrToken: `SOC-PASS-${pass.id}`, visitId: visit.id,
       visitorName: visitor.name, visitorPhone: visitor.mobile, residentName: host.name || 'Resident',
-      flat: host.flat?.flat_identifier || 'Registered Unit', purpose: visit.visit_purpose || 'Guest Visit',
+      flat: flat?.flat_identifier || 'Registered Unit',
+      building,
+      vehiclePlate: visit.vehicle_plate ?? null,
+      purpose: visit.visit_purpose || 'Guest Visit',
       passStatus: pass.pass_status, status: visit.visit_status, validityStart: pass.validity_start, validityEnd: pass.validity_end,
     };
   }
@@ -325,7 +350,9 @@ export class VisitorVisitService {
       visit_purpose?: string;
       expected_entry_time?: Date;
       check_in?: boolean;
+      manual_verified?: boolean;
       pass_token?: string;
+      vehicle_plate?: string | null;
       organization_id?: string;
     },
     passedOrgContext?: any,
@@ -354,6 +381,39 @@ export class VisitorVisitService {
         }
 
         const oldValues = toSnapshot(visitorVisit);
+        if (updateVisitorVisitDto.manual_verified) {
+          const now = new Date();
+          const dateKey = (date: Date) => new Intl.DateTimeFormat('en-IN', {
+            timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+          }).format(date);
+          const requestedAt = new Date(visitorVisit.createdAt);
+          const visitDate = new Date(visitorVisit.expected_entry_time ?? visitorVisit.createdAt);
+          if (updateVisitorVisitDto.visit_status !== 'CONFIRMED' || updateVisitorVisitDto.check_in ||
+              visitorVisit.visit_status !== 'PENDING' || visitorVisit.actual_entry_time ||
+              !Number.isFinite(requestedAt.getTime()) || !Number.isFinite(visitDate.getTime()) ||
+              dateKey(visitDate) !== dateKey(now) || now.getTime() - requestedAt.getTime() < 600000) {
+            throw new ConflictException('Only a current pending visit after the ten-minute wait can be manually verified');
+          }
+          const approvalRepository = manager.getRepository(VisitorApproval);
+          const approvals = await approvalRepository.find({
+            where: { visitor_visit_id: visitorVisit.id, organization_id: organizationId },
+            lock: { mode: 'pessimistic_write' },
+          });
+          if (approvals.some(approval => approval.approval_status === 'REJECTED')) {
+            throw new ConflictException('The resident has rejected this visit');
+          }
+          // Preserve the actual actor; never attribute a manual decision to a resident.
+          for (const approval of approvals.filter(approval => approval.approval_status === 'PENDING')) {
+            approval.approval_status = 'APPROVED';
+            approval.approver_id = (passedOrgContext?.userId ?? null);
+            approval.approved_at = now;
+            approval.rejected_at = null;
+            await approvalRepository.save(approval);
+          }
+        }
+        if (updateVisitorVisitDto.vehicle_plate !== undefined && !updateVisitorVisitDto.check_in) {
+          throw new FeedBadRequestException('Vehicle registration can only be updated during check-in');
+        }
         if (updateVisitorVisitDto.check_in) {
           if (visitorVisit.actual_entry_time) throw new ConflictException('Visitor has already checked in');
           if (visitorVisit.visit_status !== 'CONFIRMED') throw new ConflictException('Only approved visits can check in');
@@ -377,6 +437,9 @@ export class VisitorVisitService {
           const visitor = await manager.getRepository(Visitor).findOneBy({ id: visitorVisit.visitor_id, organization_id: organizationId, active: true });
           const host = await manager.getRepository(Resident).findOneBy({ id: visitorVisit.host_resident_id, organization_id: organizationId, isActive: true });
           if (!visitor || !host) throw new ConflictException('Guest or host is no longer active');
+          if (updateVisitorVisitDto.vehicle_plate !== undefined) {
+            visitorVisit.vehicle_plate = this.normalizeVehiclePlate(updateVisitorVisitDto.vehicle_plate);
+          }
           visitorVisit.actual_entry_time = new Date();
           visitorVisit.visit_status = 'CONFIRMED';
         }
@@ -664,6 +727,7 @@ export class VisitorVisitService {
       throw new FeedBadRequestException('Pass end must be after its start and in the future');
     }
 
+    const vehiclePlate = this.normalizeVehiclePlate(dto.vehicle_plate);
     const passEffects: Array<() => Promise<void>> = [];
     const visitorVisit = await this.dataSource.transaction(async manager => {
       await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`guest:${organizationId}:${dto.mobile}`]);
@@ -702,6 +766,7 @@ export class VisitorVisitService {
         host_resident_id: resident.id,
         visit_status: 'CONFIRMED',
         visit_purpose: dto.visit_purpose || 'Guest Visit',
+        vehicle_plate: vehiclePlate,
         expected_entry_time: expectedEntryTime,
       } as Partial<VisitorVisit>);
 
@@ -883,6 +948,7 @@ export class VisitorVisitService {
       visitId: visit.id,
       visitorName: visit.visitor?.name || 'Visitor',
       visitorPhone: visit.visitor?.mobile || '',
+      vehiclePlate: visit.vehicle_plate ?? null,
       purpose: visit.visit_purpose || 'Visit',
       status: visit.visit_status,
       flat: flatIdentifier,

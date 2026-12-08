@@ -38,6 +38,10 @@ export class LogoutDto {
 }
 
 export class PasswordLoginDto {
+  @IsOptional()
+  @IsUUID()
+  organizationId?: string;
+
   @IsString()
   @IsNotEmpty()
   @MaxLength(20)
@@ -47,6 +51,18 @@ export class PasswordLoginDto {
   @IsNotEmpty()
   @MinLength(6)
   @MaxLength(128)
+  password: string;
+}
+
+export class SuperAdminLoginDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(128)
+  username: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(256)
   password: string;
 }
 

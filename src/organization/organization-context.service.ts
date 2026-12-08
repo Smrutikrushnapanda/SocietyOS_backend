@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Organization } from '../database/entities/organization.entity';
+import { indiaToday } from './service-validity';
 
 export type OrganizationContext = {
   userId: string | null;
@@ -14,6 +15,7 @@ export type OrganizationContext = {
   isSuperAdmin: boolean;
   isCrossOrganization: boolean;
   targetOrganizationId: string | null;
+  serviceExpired?: boolean;
 };
 
 type AuthRequest = Request & { user: { id: string; mobileNumber?: string } };
@@ -76,6 +78,7 @@ export class OrganizationContextService {
 
     let organizationId: string | null = null;
     let targetOrganizationId: string | null = null;
+    let serviceExpired = false;
 
     if (isSuperAdmin) {
       // SUPER_ADMIN: the target organization comes from the validated header.
@@ -146,6 +149,8 @@ export class OrganizationContextService {
           if (!organization || !organization.isActive) {
             organizationId = null;
             targetOrganizationId = null;
+          } else if (organization.serviceEndDate && organization.serviceEndDate < indiaToday()) {
+            serviceExpired = true;
           }
         } catch {
           organizationId = null;
@@ -166,6 +171,7 @@ export class OrganizationContextService {
       isSuperAdmin,
       isCrossOrganization: crossOrg,
       targetOrganizationId,
+      ...(serviceExpired ? { serviceExpired: true } : {}),
     };
   }
 

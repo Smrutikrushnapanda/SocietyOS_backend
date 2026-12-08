@@ -63,6 +63,13 @@ export class VisitorController {
     return this.visitorService.findAll(req.orgContext);
   }
 
+  @Get('entry-directory')
+  @RequirePermission('visitor:manage')
+  @RequireOrganizationId()
+  async getEntryDirectory(@Request() req: any) {
+    return this.visitorService.getEntryDirectory(req.orgContext);
+  }
+
   @Get(':id')
   @ApiResponse({ status: HttpStatus.OK, type: Visitor })
   @RequirePermission('visitor:read')

@@ -1,22 +1,16 @@
 import { Module } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { initializeDataSource } from './data-source';
-import { createResilientRedisClient } from '../redis/resilient-redis';
+import { RedisModule } from '../redis/redis.module';
 
 @Module({
-  imports: [],
+  imports: [RedisModule],
   providers: [
     {
       provide: DataSource,
       useFactory: async () => await initializeDataSource(),
     },
-    {
-      provide: 'REDIS_CLIENT',
-      useFactory: () => {
-        return createResilientRedisClient(process.env.REDIS_URL);
-      },
-    },
   ],
-  exports: [DataSource, 'REDIS_CLIENT'],
+  exports: [DataSource, RedisModule],
 })
 export class DatabaseModule {}

@@ -5,6 +5,7 @@ import {
   IsDateString,
   IsUUID,
   IsBoolean,
+  MaxLength,
 } from 'class-validator';
 
 export class PreApproveVisitorVisitDto {
@@ -23,6 +24,11 @@ export class PreApproveVisitorVisitDto {
   @IsString()
   @IsOptional()
   visit_purpose?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(24)
+  vehicle_plate?: string | null;
 
   @IsDateString()
   @IsOptional()

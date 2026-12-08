@@ -10,29 +10,40 @@ import {
   Request,
   HttpCode,
   HttpStatus,
+  UploadedFile,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiTags, ApiResponse } from '@nestjs/swagger';
-import { AuthGuard } from '../auth/guards/auth.guard';
+import { AuthGuard, AllowPlatformAccess } from '../auth/guards/auth.guard';
 import { OrganizationGuard } from './organization.guard';
 import { PermissionGuard } from '../authorization/permission.guard';
 import { RequirePermission } from '../authorization/require-permission.decorator';
 import { OrganizationService } from './organization.service';
 import { Organization } from '../database/entities/organization.entity';
-import { CreateOrganizationDto } from './dto/create-organization.dto';
+import { OnboardOrganizationDto } from './dto/onboard-organization.dto';
+import { PlatformOnboardingService } from './platform-onboarding.service';
 import { UpdateOrganizationDto } from './dto/update-organization.dto';
 import { ProvisionOrganizationAdminDto } from './dto/provision-organization-admin.dto';
 
 @Controller('organizations')
+@AllowPlatformAccess()
 @ApiTags('organizations')
 @UseGuards(AuthGuard, OrganizationGuard, PermissionGuard)
 export class OrganizationController {
-  constructor(private readonly organizationService: OrganizationService) {}
+  constructor(private readonly organizationService: OrganizationService, private readonly onboarding: PlatformOnboardingService) {}
 
   @Get()
   @ApiResponse({ status: HttpStatus.OK, type: [Organization] })
   @RequirePermission('society:read')
   async findAll(@Request() req: any) {
     return this.organizationService.findAll(req.orgContext);
+  }
+
+  @Get(':id/admins')
+  @RequirePermission('admin_user:manage')
+  async listAdmins(@Request() req: any, @Param('id') id: string) {
+    return this.organizationService.listPlatformAdmins(id, req.orgContext);
   }
 
   @Get(':id')
@@ -46,11 +57,13 @@ export class OrganizationController {
   @HttpCode(HttpStatus.CREATED)
   @ApiResponse({ status: HttpStatus.CREATED, type: Organization })
   @RequirePermission('society:manage')
+  @UseInterceptors(FileInterceptor('identity', { limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 16, fieldSize: 4096 } }))
   async create(
     @Request() req: any,
-    @Body() dto: CreateOrganizationDto,
+    @Body() dto: OnboardOrganizationDto,
+    @UploadedFile() file: any,
   ) {
-    return this.organizationService.create(dto, req.orgContext);
+    return this.onboarding.create(dto, file, req.orgContext);
   }
 
   /**

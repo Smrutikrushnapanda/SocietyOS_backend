@@ -1,4 +1,4 @@
-import { Injectable, CanActivate, ExecutionContext } from '@nestjs/common';
+import { Injectable, CanActivate, ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { OrganizationContextService } from './organization-context.service';
 import { REQUIRED_ORGANIZATION_ID_KEY } from '../authorization/require-permission.decorator';
@@ -22,6 +22,9 @@ export class OrganizationGuard implements CanActivate {
     // 2. Get organization context
     const orgContext =
       await this.organizationContextService.getCurrentOrganization(request);
+    if (orgContext.serviceExpired && !orgContext.isSuperAdmin) {
+      throw new ForbiddenException('SocietyOS service has expired. Contact the platform administrator to renew access.');
+    }
 
     // 3. Check if organization-scoped operation.
     //    Phase 11 Step 2: @RequireOrganizationId() marks a route as

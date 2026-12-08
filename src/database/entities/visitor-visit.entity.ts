@@ -27,6 +27,9 @@ export class VisitorVisit {
   @Column({ type: 'varchar', length: 255, nullable: true })
   visit_purpose: string | null;
 
+  @Column({ type: 'varchar', length: 20, nullable: true })
+  vehicle_plate: string | null;
+
   @Column({ type: 'timestamp', nullable: true })
   expected_entry_time: Date | null;
 

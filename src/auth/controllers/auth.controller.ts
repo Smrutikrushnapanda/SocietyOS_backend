@@ -16,7 +16,7 @@ import type { Response } from 'express';
 import { assertSessionOrigin, deliverSession, sessionCredential, clearSessionCookie, sessionPortal } from '../session-cookie';
 import { ApiTags } from '@nestjs/swagger';
 import { AuthService } from '../auth.service';
-import { AuthGuard } from '../guards/auth.guard';
+import { AuthGuard, AllowPlatformAccess } from '../guards/auth.guard';
 
 import {
   OTPIsRequestDto,
@@ -24,6 +24,7 @@ import {
   RefreshTokenDto,
   LogoutDto,
   PasswordLoginDto,
+  SuperAdminLoginDto,
   ForgotPasswordDto,
   VerifyRecoveryOtpDto,
   ResetPasswordDto,
@@ -45,7 +46,17 @@ export class AuthController {
       throw new BadRequestException('Mobile number and password are required');
     }
     assertSessionOrigin(req);
-    return deliverSession(req, res, await this.authService.loginWithPassword(mobileNumber, password, sessionPortal(req)));
+    const portal = sessionPortal(req);
+    if (body.organizationId && portal !== 'admin') throw new BadRequestException('Organization sign-in requires the society admin portal');
+    return deliverSession(req, res, await this.authService.loginWithPassword(mobileNumber, password, portal, body.organizationId));
+  }
+
+  @Post('super-admin/login')
+  @HttpCode(HttpStatus.OK)
+  async loginSuperAdmin(@Body() body: SuperAdminLoginDto, @Request() req?: any, @Res({ passthrough: true }) res?: Response) {
+    assertSessionOrigin(req);
+    if (sessionPortal(req) !== 'super-admin') throw new UnauthorizedException('Platform portal required');
+    return deliverSession(req, res, await this.authService.loginSuperAdmin(body.username, body.password));
   }
 
   @Post('request-otp')
@@ -153,6 +164,7 @@ export class AuthController {
   }
 
   @Post('activity')
+  @AllowPlatformAccess()
   @UseGuards(AuthGuard)
   @HttpCode(HttpStatus.OK)
   async activity(@Request() req: any) {
@@ -163,6 +175,7 @@ export class AuthController {
   }
 
   @Get('me')
+  @AllowPlatformAccess()
   @UseGuards(AuthGuard)
   @HttpCode(HttpStatus.OK)
   async getMe(@Request() req: any) {

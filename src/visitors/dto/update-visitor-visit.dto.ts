@@ -20,9 +20,18 @@ export class UpdateVisitorVisitDto {
   @IsOptional()
   expected_entry_time?: string | Date;
 
+  @IsString()
+  @IsOptional()
+  @MaxLength(24)
+  vehicle_plate?: string | null;
+
   @IsBoolean()
   @IsOptional()
   check_in?: boolean;
+
+  @IsBoolean()
+  @IsOptional()
+  manual_verified?: boolean;
 
   @IsString()
   @IsOptional()

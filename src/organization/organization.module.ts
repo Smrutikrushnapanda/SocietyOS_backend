@@ -5,14 +5,17 @@ import { OrganizationContextService } from './organization-context.service';
 import { OrganizationGuard } from './organization.guard';
 import { OrganizationService } from './organization.service';
 import { OrganizationController } from './organization.controller';
+import { PlatformOrganizationController, OrganizationServiceReminderController } from './platform-organization.controller';
+import { PlatformOnboardingService } from './platform-onboarding.service';
 
 @Module({
   imports: [DatabaseModule, AuthorizationModule],
-  controllers: [OrganizationController],
+  controllers: [OrganizationController, PlatformOrganizationController, OrganizationServiceReminderController],
   providers: [
     OrganizationContextService,
     OrganizationGuard,
     OrganizationService,
+    PlatformOnboardingService,
   ],
   exports: [OrganizationContextService, OrganizationService],
 })

@@ -57,12 +57,14 @@ export class AllExceptionsFilter implements ExceptionFilter {
       },
     };
 
-    // Log the error
-    this.logger.error(
-      `HTTP ${status}: ${typeof message === 'object' ? JSON.stringify(message) : message}`,
-      exception instanceof Error ? exception.stack : undefined,
-      `Path: ${request.method} ${request.url}`,
-    );
+    const logMessage = `HTTP ${status}: ${typeof message === 'object' ? JSON.stringify(message) : message}`;
+    const authSessionRejected = status === HttpStatus.UNAUTHORIZED && request.method === 'POST' &&
+      ['/api/v1/auth/activity', '/api/v1/auth/refresh-token'].includes(request.path);
+    if (authSessionRejected) {
+      this.logger.warn(`${logMessage} (${request.method} ${request.path})`);
+    } else {
+      this.logger.error(logMessage, exception instanceof Error ? exception.stack : undefined, `Path: ${request.method} ${request.url}`);
+    }
 
     // Consistent error response
     response.status(status).json(responseBody);

@@ -3,7 +3,8 @@ import type { Response } from 'express';
 
 export function sessionPortal(req: any): string {
   const hint = String(req?.headers?.['x-portal-role'] || 'RESIDENT').toUpperCase();
-  return ['ADMIN', 'SOCIETY_ADMIN', 'SUPER_ADMIN'].includes(hint) ? 'admin' : hint === 'GUARD' ? 'guard' : 'resident';
+  if (['SUPER_ADMIN', 'SUPER-ADMIN', 'PLATFORM'].includes(hint)) return 'super-admin';
+  return ['ADMIN', 'SOCIETY_ADMIN'].includes(hint) ? 'admin' : hint === 'GUARD' ? 'guard' : 'resident';
 }
 const cookieName = (req: any) => `societyos_refresh_${sessionPortal(req)}`;
 function cookieOptions() {

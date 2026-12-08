@@ -19,6 +19,15 @@ export class Organization {
   @Column({ name: 'is_active', default: true })
   isActive: boolean;
 
+  @Column({ name: 'service_start_date', type: 'date', nullable: true })
+  serviceStartDate: string | null;
+
+  @Column({ name: 'service_end_date', type: 'date', nullable: true })
+  serviceEndDate: string | null;
+
+  @Column({ name: 'service_plan', type: 'varchar', length: 16, nullable: true })
+  servicePlan: string | null;
+
   @Column({
     name: 'created_at',
     type: 'timestamp',

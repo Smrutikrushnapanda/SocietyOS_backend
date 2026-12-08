@@ -59,6 +59,7 @@ function getRedisClient(): any {
 const SENSITIVE_AUTH_PATHS = [
   '/auth/login',
   '/auth/admin/login',
+  '/auth/super-admin/login',
   '/auth/guard/login',
   '/auth/resident/login',
   '/auth/whatsapp/request-otp',

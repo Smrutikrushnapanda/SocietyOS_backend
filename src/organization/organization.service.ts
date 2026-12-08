@@ -3,12 +3,16 @@ import {
   ForbiddenException,
   NotFoundException,
   ConflictException,
+  BadRequestException,
   InternalServerErrorException,
 } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, In } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { Organization } from '../database/entities/organization.entity';
 import { User } from '../database/entities/user.entity';
+import { UserRole } from '../database/entities/user-role.entity';
+import { AdminUser } from '../database/entities/admin-user.entity';
+import { normalizeWhatsappNumber } from '../role-admin-menu/dto/admin-user.dto';
 import { CreateOrganizationDto } from './dto/create-organization.dto';
 import { UpdateOrganizationDto } from './dto/update-organization.dto';
 import { ProvisionOrganizationAdminDto } from './dto/provision-organization-admin.dto';
@@ -56,6 +60,34 @@ export class OrganizationService {
     return org;
   }
 
+  async listPlatformAdmins(id: string, orgContext: OrganizationContext) {
+    if (!orgContext.isSuperAdmin) {
+      throw new ForbiddenException('Only SUPER_ADMIN can list platform organization administrators');
+    }
+    await this.findOne(id, orgContext);
+    const admins = await this.dataSource.getRepository(UserRole).createQueryBuilder('membership')
+      .innerJoin('membership.user', 'account')
+      .innerJoin('membership.role', 'role')
+      .select('account.id', 'userId')
+      .addSelect('account.mobileNumber', 'phone')
+      .addSelect('membership.assignedAt', 'assignedAt')
+      .where('membership.organization_id = :id', { id })
+      .andWhere('role.name = :role AND role.isActive = true', { role: 'SOCIETY_ADMIN' })
+      .orderBy('membership.assignedAt', 'DESC')
+      .getRawMany<{ userId: string; phone: string; assignedAt: Date }>();
+    if (!admins.length) return admins;
+    const aliases = (phone:string) => {
+      try { return [phone,normalizeWhatsappNumber(phone)]; }
+      catch { return [phone]; }
+    };
+    const profiles=await this.dataSource.getRepository(AdminUser).find({
+      where:{whatsappNumber:In([...new Set(admins.flatMap(admin=>aliases(admin.phone)))])},
+      select:{whatsappNumber:true,fullName:true},
+    });
+    const names=new Map(profiles.map(profile=>[profile.whatsappNumber,profile.fullName]));
+    return admins.map(admin=>({...admin,fullName:aliases(admin.phone).map(phone=>names.get(phone)).find(Boolean)??null}));
+  }
+
   async create(
     dto: CreateOrganizationDto,
     orgContext: OrganizationContext,
@@ -85,7 +117,9 @@ export class OrganizationService {
     const org = await this.findOne(id, orgContext);
 
     if (dto.name !== undefined) org.name = dto.name;
-    if (dto.identifier !== undefined) org.identifier = dto.identifier;
+    if (dto.identifier !== undefined && dto.identifier !== org.identifier) {
+      throw new BadRequestException('Organization identifiers cannot be changed.');
+    }
     if (dto.address !== undefined) org.address = dto.address;
     if (dto.isActive !== undefined) {
       if (!orgContext.isSuperAdmin) {
@@ -96,6 +130,7 @@ export class OrganizationService {
       org.isActive = dto.isActive;
     }
 
+    org.updatedAt = new Date();
     return this.repository.save(org);
   }
 
@@ -110,6 +145,7 @@ export class OrganizationService {
     }
     const org = await this.findOne(id, orgContext);
     org.isActive = false;
+    org.updatedAt = new Date();
     return this.repository.save(org);
   }
 

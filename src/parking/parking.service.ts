@@ -2,8 +2,10 @@ import {
   Injectable,
   ForbiddenException,
   NotFoundException,
+  BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, IsNull } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { ParkingSlot } from '../database/entities/parking-slot.entity';
 import { Flat } from '../database/entities/flat.entity';
@@ -19,6 +21,66 @@ export class ParkingService {
 
   private get parkingRepository() {
     return this.dataSource.getRepository(ParkingSlot);
+  }
+
+  // Never include resident-owned or assigned parking in the gate workflow.
+  private visitorBayScope(orgContext: OrganizationContext) {
+    return {
+      organization_id: this.resolveOrgId(orgContext),
+      flat_id: IsNull(),
+      resident_id: IsNull(),
+      vehicle_id: IsNull(),
+    };
+  }
+
+  async findVisitorBays(orgContext: OrganizationContext) {
+    return this.parkingRepository.find({
+      where: this.visitorBayScope(orgContext),
+      select: {
+        id: true, slot_number: true, zone: true, slot_type: true,
+        status: true, visitor_vehicle_plate: true,
+      },
+      order: { zone: 'ASC', slot_number: 'ASC' },
+    });
+  }
+
+  private normalizePlate(value: string): string {
+    const plate = typeof value === 'string' ? value.toUpperCase().replace(/[\s-]/g, '') : '';
+    if (!/^(?:[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{4}|[0-9]{2}BH[0-9]{4}[A-Z]{1,2})$/.test(plate)) {
+      throw new BadRequestException('Enter a valid Indian vehicle registration number');
+    }
+    return plate;
+  }
+
+  async occupyVisitorBay(id: string, vehiclePlate: string, orgContext: OrganizationContext) {
+    const plate = this.normalizePlate(vehiclePlate);
+    try {
+      const result = await this.parkingRepository.update({
+        ...this.visitorBayScope(orgContext), id,
+        status: 'AVAILABLE', visitor_vehicle_plate: IsNull(),
+      }, {
+        status: 'OCCUPIED', visitor_vehicle_plate: plate, updatedAt: new Date(),
+      });
+      if (result.affected !== 1) throw new ConflictException('Visitor bay is no longer available');
+      return { id, status: 'OCCUPIED', visitor_vehicle_plate: plate };
+    } catch (error) {
+      if ((error as { code?: string })?.code === '23505') {
+        throw new ConflictException('This vehicle already occupies a visitor bay');
+      }
+      throw error;
+    }
+  }
+
+  async releaseVisitorBay(id: string, vehiclePlate: string, orgContext: OrganizationContext) {
+    const plate = this.normalizePlate(vehiclePlate);
+    const result = await this.parkingRepository.update({
+      ...this.visitorBayScope(orgContext), id,
+      status: 'OCCUPIED', visitor_vehicle_plate: plate,
+    }, {
+      status: 'AVAILABLE', visitor_vehicle_plate: null, updatedAt: new Date(),
+    });
+    if (result.affected !== 1) throw new ConflictException('Visitor bay occupancy has changed');
+    return { id, status: 'AVAILABLE', visitor_vehicle_plate: null };
   }
 
   private get flatRepository() {
@@ -134,6 +196,13 @@ export class ParkingService {
     const slot = await this.findOne(id, orgContext);
     const orgId = slot.organization_id;
 
+    if (slot.visitor_vehicle_plate) {
+      if (dto.flat_id || dto.resident_id || dto.vehicle_id ||
+          (dto.status !== undefined && dto.status !== 'OCCUPIED')) {
+        throw new ConflictException('Release the visitor vehicle before changing the bay assignment or status');
+      }
+    }
+
     if (dto.flat_id !== undefined) {
       if (dto.flat_id) {
         const flat = await this.flatRepository.findOneBy({
@@ -194,7 +263,17 @@ export class ParkingService {
       }
     }
 
-    await this.parkingRepository.save(slot);
+    // Do not overwrite a guard allocation/release that happened while this
+    // admin edit was being validated. Never write the visitor plate here.
+    const result = await this.parkingRepository.update({
+      id, organization_id: orgId,
+      visitor_vehicle_plate: slot.visitor_vehicle_plate || IsNull(),
+    }, {
+      flat_id: slot.flat_id, resident_id: slot.resident_id, vehicle_id: slot.vehicle_id,
+      slot_number: slot.slot_number, zone: slot.zone, slot_type: slot.slot_type,
+      status: slot.status, updatedAt: new Date(),
+    });
+    if (result.affected !== 1) throw new ConflictException('Parking occupancy changed; refresh and try again');
     return this.findOne(id, orgContext);
   }
 
@@ -203,7 +282,10 @@ export class ParkingService {
     orgContext: OrganizationContext,
   ): Promise<ParkingSlot> {
     const slot = await this.findOne(id, orgContext);
-    await this.parkingRepository.delete({ id: slot.id });
+    const result = await this.parkingRepository.delete({
+      id: slot.id, organization_id: slot.organization_id, visitor_vehicle_plate: IsNull(),
+    });
+    if (result.affected !== 1) throw new ConflictException('Release the visitor vehicle before removing this bay');
     return slot;
   }
 }

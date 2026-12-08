@@ -22,10 +22,14 @@ import {
   createHash,
   randomBytes,
   randomInt,
+  randomUUID,
   scryptSync,
   timingSafeEqual,
 } from 'crypto';
 import { User } from '../database/entities/user.entity';
+import { Role } from '../database/entities/role.entity';
+import { UserRole } from '../database/entities/user-role.entity';
+import { readPlatformCredentials, constantTimeCredentialMatch, PLATFORM_ACCOUNT } from './platform-credentials';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
 
@@ -65,6 +69,23 @@ export class AuthService {
     return this.dataSource.getRepository(User);
   }
 
+  /** Called after platform-only, organization-scoped administrator membership validation. */
+  async revokePlatformManagedSessions(userId: string) {
+    await this.sessions.revokeAll(userId);
+  }
+
+  /** Called after platform-only, organization-scoped administrator membership validation. */
+  async resetPlatformManagedPassword(userId: string, newPassword: string) {
+    if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+      throw new BadRequestException('Password must contain 8–128 characters.');
+    }
+    await this.getUserRepository().update(userId, {
+      passwordHash: hashPassword(newPassword),
+      updatedAt: new Date(),
+    });
+    await this.sessions.revokeAll(userId);
+  }
+
   private generateId(): string {
     return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(
       /[xy]/g,
@@ -78,24 +99,41 @@ export class AuthService {
 
   private get sessions() { return new AuthSessions(this.redis); }
 
-  private async assertAccountEnabled(userId: string, organizationId?: string, portal?: string): Promise<User> {
+  private async assertAccountEnabled(userId: string, organizationId?: string, portal?: string): Promise<{ user: User; isPlatform: boolean }> {
     const user = await this.getUserRepository().findOneBy({ id: userId });
     if (!user) throw new UnauthorizedException('Account unavailable');
     const requestedPortal = portal?.toLowerCase();
-    const allowedRoles = requestedPortal === 'admin' ? ['SUPER_ADMIN', 'SOCIETY_ADMIN']
+    const allowedRoles = requestedPortal === 'admin' ? ['SOCIETY_ADMIN']
+      : requestedPortal === 'super-admin' ? ['SUPER_ADMIN']
       : requestedPortal === 'resident' ? ['RESIDENT']
       : requestedPortal === 'guard' ? ['GUARD'] : [];
     if (!this.authorizationService) {
       if (portal) throw new UnauthorizedException('Account permissions unavailable');
-      return user;
+      return { user, isPlatform: false };
     }
     const memberships = await this.authorizationService.getUserMemberships(userId);
+    const isPlatform = memberships.some(member => member.role === 'SUPER_ADMIN' && member.organizationId === null);
+    if (user.mobileNumber === PLATFORM_ACCOUNT && (!readPlatformCredentials() || !isPlatform)) {
+      throw new UnauthorizedException('Platform account unavailable');
+    }
+    if (isPlatform) {
+      if (organizationId || (portal && requestedPortal !== 'super-admin')) {
+        throw new UnauthorizedException(portal
+          ? `This account cannot sign in to the ${requestedPortal} portal. Sign in using the society administrator's own credentials.`
+          : 'Platform account cannot access an organization workspace');
+      }
+      return { user, isPlatform: true };
+    }
+    let expired = false;
     for (const member of memberships) {
       if (portal && !allowedRoles.includes(member.role)) continue;
-      if (member.role === 'SUPER_ADMIN' && member.organizationId === null) return user;
       if (!member.organizationId || (organizationId && member.organizationId !== organizationId)) continue;
       const organization = await this.dataSource.getRepository(Organization).findOneBy({ id: member.organizationId, isActive: true });
       if (!organization) continue;
+      if (organization.serviceEndDate && organization.serviceEndDate < new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())) {
+        expired = true;
+        continue;
+      }
       if (member.role === 'RESIDENT') {
         const resident = await this.dataSource.getRepository(Resident).findOneBy({ user_id: userId, organization_id: member.organizationId, isActive: true, app_access_status: true });
         if (!resident) continue;
@@ -104,8 +142,9 @@ export class AuthService {
         const staff = await this.dataSource.getRepository(StaffMember).findOneBy({ user_id: userId, organization_id: member.organizationId });
         if (!staff || staff.status?.toLowerCase() === 'inactive') continue;
       }
-      return user;
+      return { user, isPlatform: false };
     }
+    if (expired) throw new ForbiddenException('SocietyOS service has expired. Contact the platform administrator to renew access.');
     throw new UnauthorizedException(portal
       ? `This account cannot sign in to the ${requestedPortal} portal. Check your access with your society administrator.`
       : 'Account disabled or membership revoked');
@@ -114,11 +153,13 @@ export class AuthService {
   async validateAccessSession(sessionId: string, userId: string, organizationId?: string) {
     if (!sessionId || !userId) throw new UnauthorizedException('Session upgrade required');
     await this.sessions.check(sessionId, userId);
-    await this.assertAccountEnabled(userId);
+    const verified = await this.assertAccountEnabled(userId);
+    if (verified.isPlatform && organizationId) throw new ForbiddenException('Platform sessions cannot access organization workspaces');
     if (organizationId) {
       try { await this.assertAccountEnabled(userId, organizationId); }
       catch (error) { if (error instanceof UnauthorizedException) throw new ForbiddenException('Organization access unavailable'); throw error; }
     }
+    return { isPlatform: verified.isPlatform };
   }
 
   async recordActivity(sessionId: string, userId: string, portal?: string) {
@@ -127,8 +168,11 @@ export class AuthService {
     return { expiresAt: session.expiresAt, lastActivityAt: session.lastActivityAt };
   }
 
-  private async issueSession(user: User, portal?: string) {
-    await this.assertAccountEnabled(user.id, undefined, portal);
+  private async issueSession(user: User, portal?: string, platformLogin = false, organizationId?: string) {
+    if ((user.mobileNumber === PLATFORM_ACCOUNT || portal === 'super-admin') && !platformLogin) {
+      throw new UnauthorizedException('Use the dedicated platform sign-in');
+    }
+    await this.assertAccountEnabled(user.id, organizationId, portal);
     const { token, session } = await this.sessions.create(user.id, inactivitySecondsFor(portal));
     await this.getUserRepository().update(user.id, {
       isAuthenticated: true,
@@ -145,9 +189,73 @@ export class AuthService {
   }
 
   /**
+   * Dedicated environment-authenticated platform principal. Never attach the
+   * platform role to an existing phone account; ordinary OTP/password login
+   * cannot issue a session for this reserved identity.
+   */
+  async loginSuperAdmin(username: string, password: string) {
+    const credentials = readPlatformCredentials();
+    if (!credentials) {
+      throw new UnauthorizedException('Platform sign-in unavailable');
+    }
+
+    // Fixed-size, shared Redis bucket: changing the supplied username cannot
+    // bypass the limit. Increment and expiry are atomic, and Redis errors fail closed.
+    const key = 'auth:platform:attempts';
+    const count = Number(await this.redis.eval(
+      "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],900) end; return n",
+      1, key,
+    ));
+    if (count > 5) {
+      throw new HttpException('Too many platform sign-in attempts. Try again in 15 minutes.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    const usernameValid = constantTimeCredentialMatch(username.trim(), credentials.username);
+    const passwordValid = constantTimeCredentialMatch(password, credentials.password);
+    if (!usernameValid || !passwordValid) {
+      throw new UnauthorizedException('Invalid platform credentials');
+    }
+
+    const user = await this.dataSource.transaction(async manager => {
+      // PostgreSQL transaction lock serializes first-login provisioning.
+      await manager.query('SELECT pg_advisory_xact_lock($1)', [731140215]);
+      const users = manager.getRepository(User);
+      const roles = manager.getRepository(Role);
+      const memberships = manager.getRepository(UserRole);
+      const role = await roles.findOneBy({ name: 'SUPER_ADMIN', isActive: true });
+      if (!role || role.organization_id != null) {
+        throw new UnauthorizedException('Platform role unavailable');
+      }
+      const existing = await users.findOneBy({ mobileNumber: PLATFORM_ACCOUNT });
+      if (existing) {
+        const assigned = await memberships.findBy({ userId: existing.id });
+        if (assigned.length !== 1 || assigned[0].roleId !== role.id || assigned[0].organization_id !== null) {
+          throw new UnauthorizedException('Platform account configuration conflict');
+        }
+        return existing;
+      }
+      const created = await users.save(users.create({
+        id: randomUUID(),
+        mobileNumber: PLATFORM_ACCOUNT,
+        isAuthenticated: false,
+        passwordHash: null,
+      }));
+      await memberships.save(memberships.create({
+        userId: created.id,
+        roleId: role.id,
+        organization_id: null as unknown as string,
+        assignedAt: new Date(),
+      }));
+      return created;
+    });
+    const result = await this.issueSession(user, 'super-admin', true);
+    await this.redis.del(key);
+    return result;
+  }
+
+  /**
    * Password login method for registered users.
    */
-  async loginWithPassword(mobileNumber: string, password: string, portal?: string) {
+  async loginWithPassword(mobileNumber: string, password: string, portal?: string, organizationId?: string) {
     if (!mobileNumber || !password) {
       throw new BadRequestException('Mobile number and password are required');
     }
@@ -164,7 +272,7 @@ export class AuthService {
     }
 
     const userRepository = this.getUserRepository();
-    const user = await userRepository.findOneBy({ mobileNumber: cleanNumber });
+    const user = organizationId ? await this.findUserByPhone(cleanNumber) : await userRepository.findOneBy({ mobileNumber: cleanNumber });
 
     if (!user || !user.passwordHash) {
       // Execute dummy hashing to mitigate timing enumeration attacks
@@ -181,14 +289,15 @@ export class AuthService {
       throw new UnauthorizedException('Invalid mobile number or password');
     }
 
-    // Reset failed login attempts on successful authentication
+    // Reset failed login attempts on successful authentication.
     await this.redis.del(attemptsKey);
 
-    return this.issueSession(user, portal);
+    // Validate the explicitly selected organization before creating a session.
+    return this.issueSession(user, portal, false, organizationId);
   }
 
   async findUserByPhone(phone: string): Promise<User | null> {
-    if (!phone) return null;
+    if (!phone || phone.trim() === PLATFORM_ACCOUNT) return null;
     const cleanDigits = phone.replace(/\D/g, '');
     const candidateNumbers = Array.from(
       new Set(
@@ -507,7 +616,7 @@ export class AuthService {
 
   async refreshToken(refreshToken: string, rotationId?: string, portal?: string) {
     const identity = await this.sessions.lookup(refreshToken);
-    const user = await this.assertAccountEnabled(identity.userId, undefined, portal);
+    const { user } = await this.assertAccountEnabled(identity.userId, undefined, portal);
     const { token, session } = await this.sessions.rotate(refreshToken, identity, rotationId, inactivitySecondsFor(portal));
     return this.sessionResponse(user, token, session.id, session.expiresAt);
   }
@@ -529,6 +638,12 @@ export class AuthService {
       ? await this.authorizationService.getUserMemberships(user.id)
       : [];
 
+    if (user.mobileNumber === PLATFORM_ACCOUNT) {
+      return {
+        user: { id: user.id, mobileNumber: readPlatformCredentials()?.username ?? '', fullName: 'Platform administrator' },
+        memberships,
+      };
+    }
     let fullName: string | null = null;
     const guardMembership = memberships.find((membership) =>
       membership.role === 'GUARD' && membership.organizationId &&
@@ -545,7 +660,13 @@ export class AuthService {
         where: [{ whatsappNumber: normalizeWhatsappNumber(user.mobileNumber) }, { whatsappNumber: user.mobileNumber }],
         select: { fullName: true },
       });
-      fullName = admin?.fullName?.trim() || null;
+      const adminMembership = memberships.find(member => member.role === 'SOCIETY_ADMIN' &&
+        member.organizationId && (!organizationId || member.organizationId === organizationId));
+      const onboarding = adminMembership ? await this.dataSource.query(
+        'SELECT admin_name FROM organization_onboarding WHERE organization_id=$1 AND admin_user_id=$2',
+        [adminMembership.organizationId, user.id],
+      ) : [];
+      fullName = onboarding[0]?.admin_name?.trim() || admin?.fullName?.trim() || null;
     }
     return {
       user: {

@@ -10,6 +10,7 @@ import {
   Request,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { ApiTags, ApiResponse } from '@nestjs/swagger';
 import { AuthGuard } from '../auth/guards/auth.guard';
@@ -23,6 +24,7 @@ import { ParkingService } from './parking.service';
 import { ParkingSlot } from '../database/entities/parking-slot.entity';
 import { CreateParkingSlotDto } from './dto/create-parking-slot.dto';
 import { UpdateParkingSlotDto } from './dto/update-parking-slot.dto';
+import { VisitorParkingDto } from './dto/visitor-parking.dto';
 
 @Controller('parking-slots')
 @ApiTags('parking-slots')
@@ -36,6 +38,37 @@ export class ParkingController {
   @RequireOrganizationId()
   async findAll(@Request() req: any) {
     return this.parkingService.findAll(req.orgContext);
+  }
+
+  @Get('visitor-bays')
+  @RequirePermission('visitor:manage')
+  @RequireOrganizationId()
+  async visitorBays(@Request() req: any) {
+    return this.parkingService.findVisitorBays(req.orgContext);
+  }
+
+  @Post(':id/visitor-occupancy')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('visitor:manage')
+  @RequireOrganizationId()
+  async occupyVisitorBay(
+    @Request() req: any,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: VisitorParkingDto,
+  ) {
+    return this.parkingService.occupyVisitorBay(id, dto.vehicle_plate, req.orgContext);
+  }
+
+  @Post(':id/release-visitor')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission('visitor:manage')
+  @RequireOrganizationId()
+  async releaseVisitorBay(
+    @Request() req: any,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: VisitorParkingDto,
+  ) {
+    return this.parkingService.releaseVisitorBay(id, dto.vehicle_plate, req.orgContext);
   }
 
   @Get(':id')

@@ -1,10 +1,16 @@
-import { Entity, PrimaryColumn, Column, ManyToOne, JoinColumn } from 'typeorm';
+import { Entity, PrimaryColumn, Column, ManyToOne, JoinColumn, Index, Check } from 'typeorm';
 import { Organization } from './organization.entity';
 import { Flat } from './flat.entity';
 import { Resident } from './resident.entity';
 import { Vehicle } from './vehicle.entity';
 
 @Entity('parking_slots')
+@Index('parking_visitor_plate_org_unique', ['organization_id', 'visitor_vehicle_plate'], {
+  unique: true,
+  where: '"visitor_vehicle_plate" IS NOT NULL',
+})
+@Check('parking_visitor_occupancy_check',
+  `"visitor_vehicle_plate" IS NULL OR ("status" = 'OCCUPIED' AND "flat_id" IS NULL AND "resident_id" IS NULL AND "vehicle_id" IS NULL)`)
 export class ParkingSlot {
   @PrimaryColumn('uuid')
   id: string;
@@ -32,6 +38,9 @@ export class ParkingSlot {
 
   @Column({ type: 'uuid', nullable: true })
   vehicle_id: string | null;
+
+  @Column({ type: 'varchar', length: 20, nullable: true })
+  visitor_vehicle_plate: string | null;
 
   @Column({
     name: 'created_at',

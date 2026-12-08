@@ -1,10 +1,14 @@
-import { Injectable, CanActivate, ExecutionContext, UnauthorizedException, Optional } from '@nestjs/common';
+import { Injectable, CanActivate, ExecutionContext, UnauthorizedException, ForbiddenException, Optional, SetMetadata } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import { AuthService } from '../auth.service';
 
+export const PLATFORM_ACCESS_KEY = 'platform-administration-access';
+export const AllowPlatformAccess = () => SetMetadata(PLATFORM_ACCESS_KEY, true);
+
 @Injectable()
 export class AuthGuard implements CanActivate {
-  constructor(private readonly jwtService: JwtService, @Optional() private readonly auth?: AuthService) {}
+  constructor(private readonly jwtService: JwtService, @Optional() private readonly auth?: AuthService, @Optional() private readonly reflector?: Reflector) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
@@ -16,7 +20,10 @@ export class AuthGuard implements CanActivate {
       if (!payload.sub || !payload.sid || !Number.isFinite(payload.exp)) throw new Error('Invalid claims');
     } catch { throw new UnauthorizedException('Access token expired or invalid'); }
     if (!this.auth) throw new UnauthorizedException('Session verification unavailable');
-    await this.auth.validateAccessSession(payload.sid, payload.sub, request.headers['x-organization-id']);
+    const verified = await this.auth.validateAccessSession(payload.sid, payload.sub, request.headers['x-organization-id']);
+    if (verified?.isPlatform && !this.reflector?.getAllAndOverride<boolean>(PLATFORM_ACCESS_KEY, [context.getHandler(), context.getClass()])) {
+      throw new ForbiddenException('Platform sessions cannot access society administrator operations');
+    }
     request.user = { id: payload.sub, mobileNumber: payload.mobileNumber, sessionId: payload.sid };
     return true;
   }

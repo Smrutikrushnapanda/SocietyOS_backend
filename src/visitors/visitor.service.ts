@@ -2,6 +2,9 @@ import { Injectable, ForbiddenException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { Visitor } from '../database/entities/visitor.entity';
+import { Building } from '../database/entities/building.entity';
+import { Flat } from '../database/entities/flat.entity';
+import { Resident } from '../database/entities/resident.entity';
 import { OrganizationContextService } from '../organization/organization-context.service';
 import { Request } from 'express';
 import { AuditService } from '../audit/audit.service';
@@ -108,6 +111,55 @@ export class VisitorService {
     query.where('visitor.organization_id = :orgId', { orgId: organizationId });
 
     return query.getMany();
+  }
+
+  // Minimal directory for visitor entry. General building/flat administration
+  // keeps its own permissions; no resident contact/profile data is returned.
+  async getEntryDirectory(orgContext: { isSuperAdmin?: boolean; targetOrganizationId?: string; organization_id?: string }) {
+    const organizationId = orgContext?.isSuperAdmin
+      ? orgContext.targetOrganizationId
+      : orgContext?.organization_id;
+    if (!organizationId) throw new ForbiddenException('Organization context is required');
+
+    const [buildings, flats, residents] = await Promise.all([
+      this.dataSource.getRepository(Building).find({
+        where: { organization_id: organizationId, isActive: true },
+        select: { id: true, name: true, code: true },
+        order: { name: 'ASC', id: 'ASC' },
+      }),
+      this.dataSource.getRepository(Flat).find({
+        where: { organization_id: organizationId, isActive: true },
+        select: { id: true, building_id: true, flat_identifier: true, flat_type: true },
+        order: { flat_identifier: 'ASC', id: 'ASC' },
+      }),
+      this.dataSource.getRepository(Resident).find({
+        where: { organization_id: organizationId, isActive: true },
+        select: { id: true, flat_id: true, is_primary: true },
+      }),
+    ]);
+    const buildingIds = new Set(buildings.map(building => building.id));
+    const residentsByFlat = new Map<string, Resident[]>();
+    for (const resident of residents) {
+      if (!resident.flat_id) continue;
+      const occupants = residentsByFlat.get(resident.flat_id) ?? [];
+      occupants.push(resident);
+      residentsByFlat.set(resident.flat_id, occupants);
+    }
+    return {
+      buildings: buildings.map(({ id, name, code }) => ({ id, name, code })),
+      flats: flats.filter(flat => buildingIds.has(flat.building_id)).map(flat => {
+        const occupants = residentsByFlat.get(flat.id) ?? [];
+        const primary = occupants.filter(resident => resident.is_primary);
+        const host = primary.length === 1 ? primary[0] : occupants.length === 1 ? occupants[0] : undefined;
+        return {
+          id: flat.id,
+          building_id: flat.building_id,
+          flat_identifier: flat.flat_identifier,
+          flat_type: flat.flat_type,
+          host_resident_id: host?.id ?? null,
+        };
+      }),
+    };
   }
 
   async findOne(id: string, passedOrgContext?: any) {
