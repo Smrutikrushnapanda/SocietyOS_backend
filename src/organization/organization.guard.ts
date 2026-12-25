@@ -1,7 +1,8 @@
 import { Injectable, CanActivate, ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { OrganizationContextService } from './organization-context.service';
-import { REQUIRED_ORGANIZATION_ID_KEY } from '../authorization/require-permission.decorator';
+import { hasSecurityFeatures, SECURITY_FEATURE_KEY } from './feature-plan';
+import { REQUIRED_PERMISSION_KEY, REQUIRED_ORGANIZATION_ID_KEY } from '../authorization/require-permission.decorator';
 
 @Injectable()
 export class OrganizationGuard implements CanActivate {
@@ -45,6 +46,14 @@ export class OrganizationGuard implements CanActivate {
     if (requiresOrganization && !orgContext.organizationId) {
       console.log(`[OrganizationGuard DENY] path: ${request.method} ${request.url}, userId: ${userId}, orgId: ${orgContext.organizationId}, isSuperAdmin: ${orgContext.isSuperAdmin}, header: ${request.headers['x-organization-id']}`);
       return false;
+    }
+
+    if (!hasSecurityFeatures(orgContext.featurePlan)) {
+      const required = this.reflector.getAllAndOverride<string>(REQUIRED_PERMISSION_KEY, [context.getHandler(), context.getClass()]);
+      const securityFeature = this.reflector.getAllAndOverride<boolean>(SECURITY_FEATURE_KEY, [context.getHandler(), context.getClass()]);
+      if (securityFeature || required?.startsWith('visitor:')) {
+        throw new ForbiddenException('Gate and security features are not included in this society plan.');
+      }
     }
 
     // 4. Enforce organization isolation

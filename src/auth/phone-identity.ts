@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import type { EntityManager, Repository } from 'typeorm';
 import { User } from '../database/entities/user.entity';
+import { UserRole } from '../database/entities/user-role.entity';
 
 export function canonicalPhone(phone: string): string {
   if (typeof phone !== 'string' || !/^\+?[\d\s()-]+$/.test(phone.trim())) {
@@ -54,6 +55,12 @@ export async function changeUserPhone(
   if (!user) throw new NotFoundException('Linked user account not found');
   const next = canonicalPhone(phone);
   if (canonicalPhone(user.mobileNumber) === next) return null;
+  // One login is shared by all memberships. A society-local edit must not
+  // change another society's login credentials or contact identity.
+  const memberships = await manager.getRepository(UserRole).findBy({ userId });
+  if (memberships.length > 1) {
+    throw new ConflictException('This login is shared by multiple societies. Contact platform support to change its mobile number.');
+  }
   if (
     expectedPhone !== undefined &&
     canonicalPhone(user.mobileNumber) !== canonicalPhone(expectedPhone)

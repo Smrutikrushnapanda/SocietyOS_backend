@@ -1,4 +1,5 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { parseVisitorRules } from './visitor-rules';
 import { DataSource } from 'typeorm';
 import { randomUUID } from 'crypto';
 import sharp from 'sharp';
@@ -12,6 +13,18 @@ import { validateMessageTemplates } from '../whatsapp/whatsapp-template.service'
 @Injectable()
 export class SocietySettingsService {
   constructor(private readonly source: DataSource, private readonly files: FileService) {}
+  async visitorRules(organizationId: string) {
+    const saved = await this.read(organizationId);
+    return saved.visitorRules ?? { policies: [], deliveryPartners: [], revision: 0 };
+  }
+  async saveVisitorRules(organizationId: string, raw: unknown) {
+    const next = parseVisitorRules(raw);
+    const result = await this.change(organizationId, settings => {
+      if ((settings.visitorRules?.revision ?? 0) !== next.revision) throw new ConflictException('Visitor rules changed. Refresh and try again.');
+      settings.visitorRules = { ...next, revision: next.revision + 1 };
+    });
+    return result.visitorRules!;
+  }
   async read(organizationId: string) {
     const organization = await this.source.getRepository(Organization).findOne({ where: { id: organizationId, isActive: true }, select: { id: true, name: true, address: true, master_settings: true } });
     if (!organization) throw new NotFoundException('Society not found');

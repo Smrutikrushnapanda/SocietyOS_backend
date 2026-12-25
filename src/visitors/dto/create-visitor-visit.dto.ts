@@ -30,4 +30,9 @@ export class CreateVisitorVisitDto {
   @IsUUID()
   @IsOptional()
   host_resident_id?: string;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(24)
+  vehicle_plate?: string | null;
 }

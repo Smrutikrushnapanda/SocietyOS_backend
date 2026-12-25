@@ -39,7 +39,7 @@ export class NotificationController {
   ) {
     const userId: string = req.user.id;
     const organizationId: string = req.orgContext.organizationId;
-    return this.notificationService.findAllForUser(userId, organizationId);
+    return this.notificationService.findAllForUser(userId, organizationId, req.orgContext.featurePlan);
   }
 
   @Get('page')
@@ -61,6 +61,7 @@ export class NotificationController {
       page === undefined ? 1 : Number(page),
       unread === 'true',
       state,
+      req.orgContext.featurePlan,
     );
   }
 
@@ -77,7 +78,7 @@ export class NotificationController {
   ) {
     const userId: string = req.user.id;
     const organizationId: string = req.orgContext.organizationId;
-    return this.notificationService.findOneForUser(id, userId, organizationId);
+    return this.notificationService.findOneForUser(id, userId, organizationId, req.orgContext.featurePlan);
   }
 
   @Patch('read-all')
@@ -109,6 +110,6 @@ export class NotificationController {
   ) {
     const userId: string = req.user.id;
     const organizationId: string = req.orgContext.organizationId;
-    return this.notificationService.markRead(id, userId, organizationId);
+    return this.notificationService.markRead(id, userId, organizationId, req.orgContext.featurePlan);
   }
 }

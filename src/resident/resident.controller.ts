@@ -33,16 +33,20 @@ import {
 /**
  * Phase 11 Step 2: resident endpoints are authenticated, permission-checked
  * (resident:read / resident:manage) and organization-scoped via req.orgContext.
+ * GET /residents/me is a self-profile endpoint scoped strictly to req.user.id
+ * inside the active organization so authenticated RESIDENT users can load their
+ * own profile without holding the directory-level resident:read permission.
  */
 @Controller('residents')
 @ApiTags('residents')
-@UseGuards(AuthGuard, OrganizationGuard, PermissionGuard)
+@UseGuards(AuthGuard, OrganizationGuard)
 export class ResidentController {
   constructor(private readonly residentService: ResidentService) {}
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @ApiResponse({ status: HttpStatus.CREATED, type: Resident })
+  @UseGuards(PermissionGuard)
   @RequirePermission('resident:manage')
   @RequireOrganizationId()
   async createResident(
@@ -66,6 +70,7 @@ export class ResidentController {
   @Post('onboard')
   @HttpCode(HttpStatus.CREATED)
   @ApiResponse({ status: HttpStatus.CREATED, type: Resident })
+  @UseGuards(PermissionGuard)
   @RequirePermission('resident:manage')
   @RequireOrganizationId()
   async onboardResident(
@@ -80,7 +85,6 @@ export class ResidentController {
 
   @Get('me')
   @ApiResponse({ status: HttpStatus.OK, type: Resident })
-  @RequirePermission('resident:read')
   @RequireOrganizationId()
   async findMe(@Request() req: any) {
     const userId = req.user?.id;
@@ -92,6 +96,7 @@ export class ResidentController {
 
   @Get()
   @ApiResponse({ status: HttpStatus.OK, type: [Resident] })
+  @UseGuards(PermissionGuard)
   @RequirePermission('resident:read')
   @RequireOrganizationId()
   async findAll(@Request() req: any) {
@@ -100,6 +105,7 @@ export class ResidentController {
 
   @Post('bulk-import')
   @HttpCode(HttpStatus.OK)
+  @UseGuards(PermissionGuard)
   @RequirePermission('resident:manage')
   @RequireOrganizationId()
   async bulkImport(
@@ -111,6 +117,7 @@ export class ResidentController {
 
   @Get(':id')
   @ApiResponse({ status: HttpStatus.OK, type: Resident })
+  @UseGuards(PermissionGuard)
   @RequirePermission('resident:read')
   @RequireOrganizationId()
   async findOne(@Request() req: any, @Param('id') id: string) {
@@ -120,6 +127,7 @@ export class ResidentController {
   @Patch(':id')
   @HttpCode(HttpStatus.OK)
   @ApiResponse({ status: HttpStatus.OK, type: Resident })
+  @UseGuards(PermissionGuard)
   @RequirePermission('resident:manage')
   @RequireOrganizationId()
   async update(
@@ -134,6 +142,7 @@ export class ResidentController {
   @Delete(':id')
   @HttpCode(HttpStatus.OK)
   @ApiResponse({ status: HttpStatus.OK, type: Resident })
+  @UseGuards(PermissionGuard)
   @RequirePermission('resident:manage')
   @RequireOrganizationId()
   async remove(@Request() req: any, @Param('id') id: string) {
@@ -144,6 +153,7 @@ export class ResidentController {
   @Patch(':residentId/assign-flat')
   @HttpCode(HttpStatus.OK)
   @ApiResponse({ status: HttpStatus.OK, type: Resident })
+  @UseGuards(PermissionGuard)
   @RequirePermission('resident:manage')
   @RequireOrganizationId()
   async assignFlat(

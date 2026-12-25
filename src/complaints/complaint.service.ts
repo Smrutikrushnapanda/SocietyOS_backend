@@ -18,6 +18,7 @@ import { Notification } from '../database/entities/notification.entity';
 import { UserRole } from '../database/entities/user-role.entity';
 import { Flat } from '../database/entities/flat.entity';
 import { Resident } from '../database/entities/resident.entity';
+import { StaffMember } from '../database/entities/staff-member.entity';
 import { CreateComplaintDto } from './dto';
 import { UpdateComplaintDto } from './dto';
 import {
@@ -60,6 +61,51 @@ export class ComplaintService {
         passed?.entityOrganizationId ?? entityOrganizationId ?? null,
       request: passed?.request,
     };
+  }
+
+  private async validatePriority(org: string, code: string) {
+    const repo = this.dataSource.getRepository(ComplaintPriorityConfig);
+    const config = await repo.findOneBy({ organization_id: org, priority: code });
+    if (config ? config.status !== 'Active' : !['LOW','MEDIUM','HIGH','URGENT'].includes(code) || (await repo.countBy({ organization_id: org })) > 0) throw new BadRequestException('Choose an active complaint priority');
+  }
+
+  async directory(context: ComplaintContext) {
+    const org = this.organizationId(context);
+    const [residents, flats, memberships, staff] = await Promise.all([
+      this.dataSource.getRepository(Resident).find({ where: { organization_id: org, isActive: true } }),
+      this.dataSource.getRepository(Flat).find({ where: { organization_id: org, isActive: true }, relations: { building: true } }),
+      this.dataSource.getRepository(UserRole).find({ where: { organization_id: org }, relations: { role: true } }),
+      this.dataSource.getRepository(StaffMember).find({ where: { organization_id: org } }),
+    ]);
+    const staffByUser = new Map(staff.filter(s => s.user_id).map(s => [s.user_id, s]));
+    return {
+      residents: residents.filter(r => r.flat_id && memberships.some(m => m.userId === r.user_id && m.role?.isActive && m.role.name === 'RESIDENT')).map(r => ({ id: r.id, name: r.name || 'Resident', flatId: r.flat_id })),
+      flats: flats.map(f => ({ id: f.id, name: [f.building?.name, f.flat_identifier].filter(Boolean).join(' · ') })),
+      assignees: memberships.filter(m => m.role?.isActive && ['SOCIETY_ADMIN','GUARD'].includes(m.role.name) && staffByUser.get(m.userId)?.status !== 'Inactive').map(m => ({ id: m.userId, name: staffByUser.get(m.userId)?.name || `${m.role.name.replace(/_/g,' ')} (${m.userId.slice(0,8)})` })),
+    };
+  }
+
+  async createForResident(dto: CreateComplaintDto, context: ComplaintContext) {
+    const org = this.organizationId(context);
+    if (!dto.resident_id || !dto.flat_id || dto.assigned_to) throw new BadRequestException('Select a resident and flat; assign staff after creating the ticket');
+    await this.validatePriority(org, dto.priority || 'MEDIUM');
+    const saved = await this.dataSource.transaction(async manager => {
+      const resident = await manager.getRepository(Resident).findOneBy({ id: dto.resident_id, organization_id: org, flat_id: dto.flat_id, isActive: true });
+      if (!resident) throw new ForbiddenException('Resident or flat not found in this society');
+      if (!(await manager.getRepository(Flat).findOneBy({ id: resident.flat_id, organization_id: org, isActive: true }))) throw new ForbiddenException('Active flat required');
+      const membership = await manager.getRepository(UserRole).findOne({ where: { userId: resident.user_id, organization_id: org }, relations: { role: true } });
+      if (!membership?.role?.isActive || membership.role.name !== 'RESIDENT') throw new ForbiddenException('Active resident membership required');
+      const repo = manager.getRepository(Complaint);
+      const now = new Date();
+      const ticket = await repo.save(repo.create({ id: randomUUID(), organization_id: org, resident_id: resident.id, flat_id: resident.flat_id, category: dto.category, subject: dto.subject, description: dto.description, priority: dto.priority || 'MEDIUM', status: 'OPEN', assigned_to: null, resolved_at: null, created_at: now, updated_at: now }));
+      const notificationId = randomUUID();
+      await manager.getRepository(Notification).save({ id: notificationId, organization_id: org, recipient_user_id: resident.user_id, type: 'COMPLAINT', title: ticket.subject, body: 'Maintenance request registered by society management.', data: { complaintId: ticket.id, status: 'OPEN' }, is_read: false, read_at: null, created_at: now, updated_at: now });
+      await this.notificationEvents?.resident(manager, org, resident.id, NotificationCategory.COMPLAINT, ticket.id, `complaint:${ticket.id}:${notificationId}`);
+      return ticket;
+    });
+    await recordAudit(this.auditService, { ...resolveAuditContext({ orgContext: context, actorUserId: context.actorUserId, entityOrganizationId: org }), action: AuditAction.CREATE, entity_type: AuditEntityType.COMPLAINT, entity_id: saved.id, old_values: null, new_values: toSnapshot(saved) } as never);
+    if (process.env.COMPLAINT_DELIVERY_ENABLED !== 'true') void this.whatsappEvents?.resident(org, saved.resident_id, 'COMPLAINT', `Maintenance request registered: ${saved.subject}. Open SocietyOS for details.`);
+    return saved;
   }
 
   private emitAudit(
@@ -155,6 +201,8 @@ export class ComplaintService {
           })
         : null;
 
+    if (!resident || resident.isActive === false) throw new ForbiddenException('Active resident profile required');
+    if (createDto.assigned_to) throw new ForbiddenException('Residents cannot assign staff');
     let resolvedResidentId: string;
     if (resident) {
       if (
@@ -209,6 +257,7 @@ export class ComplaintService {
 
     if (!resolvedFlatId) throw new BadRequestException('Assign a flat to the resident before raising a facility ticket.');
 
+    await this.validatePriority(orgId, createDto.priority || 'MEDIUM');
     const complaint: Complaint = this.dataSource
       .getRepository(Complaint)
       .create({
@@ -226,9 +275,13 @@ export class ComplaintService {
         created_at: new Date(),
         updated_at: new Date(),
       });
-    const saved = await this.dataSource
-      .getRepository(Complaint)
-      .save(complaint);
+    const saved = await this.dataSource.transaction(async manager => {
+      const ticket = await manager.getRepository(Complaint).save(complaint);
+      const notificationId = randomUUID();
+      await manager.getRepository(Notification).save({ id: notificationId, organization_id: orgId, recipient_user_id: resident.user_id, type: 'COMPLAINT', title: ticket.subject, body: 'Your helpdesk request has been registered.', data: { complaintId: ticket.id, status: 'OPEN' }, is_read: false, read_at: null, created_at: new Date(), updated_at: new Date() });
+      await this.notificationEvents?.resident(manager, orgId, resident.id, NotificationCategory.COMPLAINT, ticket.id, `complaint:${ticket.id}:${notificationId}`);
+      return ticket;
+    });
     await recordAudit(this.auditService, {
       ...resolveAuditContext({
         orgContext,
@@ -241,6 +294,7 @@ export class ComplaintService {
       new_values: toSnapshot(saved),
       ...extractRequestMeta(undefined),
     } as never);
+    if (process.env.COMPLAINT_DELIVERY_ENABLED !== 'true') void this.whatsappEvents?.resident(orgId, saved.resident_id, 'COMPLAINT', 'Your SocietyOS helpdesk request has been registered. Open the app for details.');
     return saved;
   }
 
@@ -326,7 +380,7 @@ export class ComplaintService {
   }
 
   private organizationId(context: ComplaintContext): string {
-    const organizationId = context?.organizationId;
+    const organizationId = context?.targetOrganizationId ?? context?.organizationId;
     if (!organizationId)
       throw new ForbiddenException('Organization context is required');
     return organizationId;
@@ -342,6 +396,7 @@ export class ComplaintService {
     const actorUserId = context.actorUserId ?? context.userId;
     if (!actorUserId)
       throw new ForbiddenException('Authenticated actor is required');
+    if (dto.priority) await this.validatePriority(organizationId, dto.priority);
     const change = await this.dataSource.transaction(async (manager) => {
       const repo = manager.getRepository(Complaint);
       const complaint = await repo.findOne({
@@ -349,6 +404,9 @@ export class ComplaintService {
         lock: { mode: 'pessimistic_write' },
       });
       if (!complaint) return null;
+      if (dto.assigned_to && !['OPEN','IN_PROGRESS'].includes(complaint.status)) throw new BadRequestException('Only active tickets can be assigned');
+      if (dto.assigned_to && complaint.status === 'OPEN' && !dto.status) dto = { ...dto, status: 'IN_PROGRESS' };
+      if (dto.assigned_to && dto.assigned_to === complaint.assigned_to && !dto.status && !dto.priority) return { saved: complaint, oldValues: toSnapshot(complaint) };
       const oldValues = toSnapshot(complaint);
       const previous = complaint.status;
       if (dto.status) {
@@ -386,6 +444,8 @@ export class ComplaintService {
           throw new BadRequestException(
             'Assignee must be authorized staff in this organization',
           );
+        const staff = await manager.getRepository(StaffMember).findOneBy({ user_id: dto.assigned_to, organization_id: organizationId });
+        if (staff?.status === 'Inactive') throw new BadRequestException('Assignee is inactive');
         complaint.assigned_to = dto.assigned_to;
       }
       if (dto.priority) complaint.priority = dto.priority;
@@ -393,11 +453,12 @@ export class ComplaintService {
       const saved = await repo.save(complaint);
       if (
         dto.status ||
-        (dto.assigned_to && dto.assigned_to !== oldValues?.assigned_to)
+        (dto.assigned_to && dto.assigned_to !== oldValues?.assigned_to) || (dto.priority && dto.priority !== oldValues?.priority)
       ) {
         const resident = await manager.getRepository(Resident).findOneBy({
           id: complaint.resident_id,
           organization_id: organizationId,
+          isActive: true,
         });
         if (resident) {
           const notificationId = randomUUID();
@@ -405,11 +466,11 @@ export class ComplaintService {
             id: notificationId,
             organization_id: organizationId,
             recipient_user_id: resident.user_id,
-            type: 'MAINTENANCE',
+            type: 'COMPLAINT',
             title: complaint.subject,
             body: dto.status
               ? `Request status: ${complaint.status}`
-              : 'Responsible staff assigned',
+              : dto.assigned_to ? 'Responsible staff assigned' : `Request priority: ${complaint.priority}`,
             data: { complaintId: id, status: complaint.status },
             is_read: false,
             read_at: null,
@@ -428,7 +489,7 @@ export class ComplaintService {
       }
       return { saved, oldValues };
     });
-    if (change && (dto.status || (dto.assigned_to && dto.assigned_to !== change.oldValues?.assigned_to))) {
+    if (process.env.COMPLAINT_DELIVERY_ENABLED !== 'true' && change && (dto.status || (dto.assigned_to && dto.assigned_to !== change.oldValues?.assigned_to) || (dto.priority && dto.priority !== change.oldValues?.priority))) {
       void this.whatsappEvents?.resident(organizationId, change.saved.resident_id, 'COMPLAINT',
         `*Complaint update*\n\n${change.saved.subject}\n${dto.status ? `Status: ${change.saved.status}` : 'Responsible staff assigned'}\nOpen SocietyOS for details.`);
     }

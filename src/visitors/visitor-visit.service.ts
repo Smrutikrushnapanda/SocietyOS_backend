@@ -18,10 +18,13 @@ import { isUUID } from 'class-validator';
 import QRCode from 'qrcode';
 import { VisitorVisit } from '../database/entities/visitor-visit.entity';
 import { Visitor } from '../database/entities/visitor.entity';
+import { Organization } from '../database/entities/organization.entity';
+import { assertNewVisitorCategory } from '../society-settings/visitor-rules';
 import { Resident } from '../database/entities/resident.entity';
 import { Flat } from '../database/entities/flat.entity';
 import { OrganizationContextService } from '../organization/organization-context.service';
 import { PreApproveVisitorVisitDto } from './dto/pre-approve-visitor-visit.dto';
+import { LogWalkInDto } from './dto/log-walk-in.dto';
 import { Request } from 'express';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditEntityType } from '../audit/audit.enums';
@@ -55,6 +58,41 @@ export class VisitorVisitService {
     @Optional() private readonly live?: VisitorLiveEvents,
     @Optional() private readonly whatsappEvents?: WhatsAppEventsService,
   ) {}
+
+  private async validateNewCategory(organizationId: string, purpose: string | undefined) {
+    const organization = await this.dataSource.getRepository(Organization).findOne({ where: { id: organizationId }, select: { id: true, master_settings: true } });
+    assertNewVisitorCategory(organization?.master_settings?.visitorRules, purpose);
+  }
+
+  async logWalkIn(dto: LogWalkInDto, orgContext: any) {
+    const org = orgContext.isSuperAdmin ? orgContext.targetOrganizationId : orgContext.organizationId ?? orgContext.organization_id;
+    if (!org) throw new ForbiddenException('Organization context is required');
+    const name = dto.name.trim(), purpose = dto.visit_purpose.trim(), mobile = dto.mobile?.trim() || '';
+    if (!name || !purpose) throw new FeedBadRequestException('Visitor name and purpose are required');
+    const plate = this.normalizeVehiclePlate(dto.vehicle_plate);
+    await this.validateNewCategory(org, purpose);
+    const saved = await this.dataSource.transaction(async manager => {
+      const host = await manager.getRepository(Resident).findOneBy({ id: dto.host_resident_id, organization_id: org, isActive: true });
+      if (!host) throw new ForbiddenException('Host resident not found or access denied');
+      const visitorRepo = manager.getRepository(Visitor);
+      // Reuse known identities only when the supplied phone is real, and never
+      // associate unknown-phone guests with one shared placeholder identity.
+      let visitor: Visitor | null = null;
+      if (mobile) {
+        await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`guest:${org}:${mobile}`]);
+        visitor = await visitorRepo.findOneBy({ organization_id: org, mobile });
+        if (visitor && !visitor.active) throw new ConflictException('Visitor is no longer active');
+        if (visitor && visitor.name.trim().toLowerCase() !== name.toLowerCase()) throw new ConflictException('This mobile number belongs to a different visitor name. Verify the identity.');
+      }
+      if (!visitor) visitor = await visitorRepo.save(visitorRepo.create({ id: randomUUID(), organization_id: org, name, mobile, active: true }));
+      const repo = manager.getRepository(VisitorVisit);
+      const now = new Date();
+      return repo.save(repo.create({ id: randomUUID(), organization_id: org, visitor_id: visitor.id, host_resident_id: host.id, visit_status: 'PENDING', visit_purpose: purpose, expected_entry_time: now, vehicle_plate: plate, createdAt: now, updatedAt: now }));
+    });
+    this.live?.publish(saved, 'visit.created');
+    await recordAudit(this.auditService, { ...resolveAuditContext({ orgContext, entityOrganizationId: org }), action: AuditAction.CREATE, entity_type: AuditEntityType.VISITOR_VISIT, entity_id: saved.id, old_values: null, new_values: toSnapshot(saved), ...extractRequestMeta(undefined) } as never);
+    return saved;
+  }
 
   private buildAuditOptions(
     passed?: AuditCallContext,
@@ -136,6 +174,7 @@ export class VisitorVisitService {
       visit_purpose?: string;
       expected_entry_time?: Date;
       host_resident_id?: string;
+      vehicle_plate?: string | null;
     },
     passedOrgContext?: any,
   ) {
@@ -173,10 +212,12 @@ export class VisitorVisitService {
     }
 
     // Validate host resident belongs to the target organization if provided
+    if (!createVisitorVisitDto.host_resident_id) throw new FeedBadRequestException('A destination host resident is required');
     if (createVisitorVisitDto.host_resident_id) {
       const resident = await this.dataSource.getRepository(Resident).findOneBy({
         id: createVisitorVisitDto.host_resident_id,
         organization_id: targetOrganizationId,
+        isActive: true,
       });
       if (!resident) {
         throw new ForbiddenException(
@@ -186,13 +227,7 @@ export class VisitorVisitService {
     }
 
     // Validate visit status
-    const validStatuses = [
-      'PENDING',
-      'CONFIRMED',
-      'COMPLETED',
-      'CANCELLED',
-      'EXPIRED',
-    ];
+    const validStatuses = ['PENDING'];
     if (!validStatuses.includes(createVisitorVisitDto.visit_status)) {
       throw new ForbiddenException('Invalid visit status');
     }
@@ -200,6 +235,7 @@ export class VisitorVisitService {
     const expectedEntryTime = createVisitorVisitDto.expected_entry_time
       ? new Date(createVisitorVisitDto.expected_entry_time)
       : undefined;
+    await this.validateNewCategory(targetOrganizationId, createVisitorVisitDto.visit_purpose);
 
     const visitorVisit = this.dataSource.getRepository(VisitorVisit).create({
       id: randomUUID(),
@@ -209,6 +245,7 @@ export class VisitorVisitService {
       visit_status: createVisitorVisitDto.visit_status as
         'PENDING' | 'CONFIRMED' | 'COMPLETED' | 'CANCELLED' | 'EXPIRED',
       visit_purpose: createVisitorVisitDto.visit_purpose,
+      vehicle_plate: this.normalizeVehiclePlate(createVisitorVisitDto.vehicle_plate),
       expected_entry_time: expectedEntryTime,
     } as Partial<VisitorVisit>);
 
@@ -381,6 +418,17 @@ export class VisitorVisitService {
         }
 
         const oldValues = toSnapshot(visitorVisit);
+        if (visitorVisit.visit_status === 'PENDING' && updateVisitorVisitDto.visit_status === 'CONFIRMED' && !updateVisitorVisitDto.manual_verified) throw new ConflictException('Resident approval or verified manual approval is required');
+        if (visitorVisit.visit_status === 'COMPLETED') {
+          if (updateVisitorVisitDto.visit_status === 'COMPLETED' && !updateVisitorVisitDto.check_in && !updateVisitorVisitDto.visit_purpose && !updateVisitorVisitDto.expected_entry_time && updateVisitorVisitDto.vehicle_plate === undefined && !updateVisitorVisitDto.manual_verified) return { saved: visitorVisit, oldValues };
+          throw new ConflictException('Completed visits cannot be modified');
+        }
+        if (updateVisitorVisitDto.visit_status === 'COMPLETED' && (visitorVisit.visit_status !== 'CONFIRMED' || !visitorVisit.actual_entry_time || updateVisitorVisitDto.check_in)) {
+          throw new ConflictException('Only visitors currently inside can check out');
+        }
+        if (visitorVisit.actual_entry_time && updateVisitorVisitDto.visit_status && !['CONFIRMED', 'COMPLETED'].includes(updateVisitorVisitDto.visit_status)) {
+          throw new ConflictException('Record checkout for a visitor already inside');
+        }
         if (updateVisitorVisitDto.manual_verified) {
           const now = new Date();
           const dateKey = (date: Date) => new Intl.DateTimeFormat('en-IN', {
@@ -430,6 +478,11 @@ export class VisitorVisitService {
           if (updateVisitorVisitDto.pass_token && !pass) throw new NotFoundException('Guest pass not found for this visit');
           if (passes.length > 1 && !updateVisitorVisitDto.pass_token) throw new ConflictException('Scan the guest pass to select its visit');
           if (pass) this.assertPassActive(pass, visitorVisit);
+          else {
+            const dateKey = (date: Date) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+            const scheduled = new Date(visitorVisit.expected_entry_time ?? visitorVisit.createdAt);
+            if (!Number.isFinite(scheduled.getTime()) || dateKey(scheduled) !== dateKey(new Date())) throw new ConflictException('This visit is not scheduled for today (IST)');
+          }
           this.assertApprovalsApproved(await manager.getRepository(VisitorApproval).find({
             where: { visitor_visit_id: visitorVisit.id, organization_id: organizationId },
             lock: { mode: 'pessimistic_write' },
@@ -467,6 +520,7 @@ export class VisitorVisitService {
               : null;
         }
 
+        visitorVisit.updatedAt = new Date();
         const saved = await repository.save(visitorVisit);
         if (updateVisitorVisitDto.check_in) {
           await this.notificationEvents?.resident(
@@ -517,6 +571,7 @@ export class VisitorVisitService {
       const repository = manager.getRepository(VisitorVisit);
       const visitorVisit = await repository.findOne({ where: { id, organization_id: organizationId }, lock: { mode: 'pessimistic_write' } });
       if (!visitorVisit) throw new ForbiddenException('Visitor visit not found or access denied');
+      if (visitorVisit.actual_entry_time || visitorVisit.visit_status === 'COMPLETED') throw new ConflictException('An entered or completed visit cannot be cancelled');
       const oldValues = toSnapshot(visitorVisit);
       visitorVisit.visit_status = 'CANCELLED';
       await repository.save(visitorVisit);
@@ -728,6 +783,7 @@ export class VisitorVisitService {
     }
 
     const vehiclePlate = this.normalizeVehiclePlate(dto.vehicle_plate);
+    await this.validateNewCategory(organizationId, dto.visit_purpose);
     const passEffects: Array<() => Promise<void>> = [];
     const visitorVisit = await this.dataSource.transaction(async manager => {
       await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`guest:${organizationId}:${dto.mobile}`]);

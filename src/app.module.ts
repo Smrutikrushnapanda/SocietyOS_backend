@@ -31,6 +31,7 @@ import { StaffModule } from './staff/staff.module';
 import { RoleAdminMenuModule } from './role-admin-menu/role-admin-menu.module';
 import { WhatsAppModule } from './whatsapp/whatsapp.module';
 import { WeatherModule } from './weather/weather.module';
+import { RadioModule } from './radio/radio.module';
 
 @Module({
   imports: [
@@ -63,6 +64,7 @@ import { WeatherModule } from './weather/weather.module';
     RoleAdminMenuModule,
     WhatsAppModule,
     WeatherModule,
+    RadioModule,
   ],
   controllers: [AppController, HealthController],
   providers: [AppService],

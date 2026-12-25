@@ -60,6 +60,12 @@ export class NotificationDeliveryWorker {
     );
   }
 
+  static forComplaints(source: DataSource, provider: FirebaseNotificationProvider): NotificationDeliveryWorker {
+    fcmDispatchGuard.assertAllowed();
+    if (process.env.COMPLAINT_DELIVERY_ENABLED !== 'true') throw new ForbiddenException('Complaint delivery disabled');
+    return new NotificationDeliveryWorker(new PostgresDeliveryStore(source, undefined, 'PUSH', [NotificationCategory.COMPLAINT]), new BusinessDeliveryEligibility(source), provider, Math.random, DELIVERY_TIMEOUT_MS);
+  }
+
   static forNotices(
     source: DataSource,
     provider: FirebaseNotificationProvider,
@@ -96,11 +102,11 @@ export class NotificationDeliveryWorker {
       const result: SendResult | null = await Promise.race([
         this.provider.sendToTokens([token], {
           title:
-            row.category === NotificationCategory.POLL ? 'New community poll' : row.category === NotificationCategory.EMERGENCY
+            row.category === NotificationCategory.COMPLAINT ? 'Helpdesk request updated' : row.category === NotificationCategory.POLL ? 'New community poll' : row.category === NotificationCategory.EMERGENCY
               ? 'SocietyOS emergency notice'
               : 'SocietyOS',
           body:
-            row.category === NotificationCategory.POLL ? 'Open SocietyOS → Notices → Community Polls to vote.' : row.category === NotificationCategory.EMERGENCY
+            row.category === NotificationCategory.COMPLAINT ? 'Open SocietyOS to see your maintenance request.' : row.category === NotificationCategory.POLL ? 'Open SocietyOS → Notices → Community Polls to vote.' : row.category === NotificationCategory.EMERGENCY
               ? 'Open SocietyOS to read an emergency notice.'
               : 'You have a new update.',
           dataOnly: platform !== 'ANDROID' && platform !== 'IOS',

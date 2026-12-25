@@ -1,5 +1,8 @@
 import { AuthSessions, inactivitySecondsFor } from './auth-sessions';
+import { hasSecurityFeatures } from '../organization/feature-plan';
 import { Organization } from '../database/entities/organization.entity';
+import { Flat } from '../database/entities/flat.entity';
+import { indiaToday } from '../organization/service-validity';
 import { Resident } from '../database/entities/resident.entity';
 import { StaffMember } from '../database/entities/staff-member.entity';
 import { AdminUser } from '../database/entities/admin-user.entity';
@@ -99,7 +102,13 @@ export class AuthService {
 
   private get sessions() { return new AuthSessions(this.redis); }
 
-  private async assertAccountEnabled(userId: string, organizationId?: string, portal?: string): Promise<{ user: User; isPlatform: boolean }> {
+  private async assertAccountEnabled(userId: string, organizationId?: string, portal?: string): Promise<{
+    user: User;
+    isPlatform: boolean;
+    organizationId?: string;
+    organization?: Organization;
+    membership?: { role: string; permissions: string[] };
+  }> {
     const user = await this.getUserRepository().findOneBy({ id: userId });
     if (!user) throw new UnauthorizedException('Account unavailable');
     const requestedPortal = portal?.toLowerCase();
@@ -139,10 +148,11 @@ export class AuthService {
         if (!resident) continue;
       }
       if (member.role === 'GUARD') {
+        if (!hasSecurityFeatures(organization.featurePlan)) continue;
         const staff = await this.dataSource.getRepository(StaffMember).findOneBy({ user_id: userId, organization_id: member.organizationId });
         if (!staff || staff.status?.toLowerCase() === 'inactive') continue;
       }
-      return { user, isPlatform: false };
+      return { user, isPlatform: false, organizationId: member.organizationId, organization, membership: member };
     }
     if (expired) throw new ForbiddenException('SocietyOS service has expired. Contact the platform administrator to renew access.');
     throw new UnauthorizedException(portal
@@ -155,11 +165,29 @@ export class AuthService {
     await this.sessions.check(sessionId, userId);
     const verified = await this.assertAccountEnabled(userId);
     if (verified.isPlatform && organizationId) throw new ForbiddenException('Platform sessions cannot access organization workspaces');
-    if (organizationId) {
+    // The unscoped check may already have validated this exact membership,
+    // active organization and profile. Reuse that result only in this request.
+    if (organizationId && verified.organizationId !== organizationId) {
       try { await this.assertAccountEnabled(userId, organizationId); }
       catch (error) { if (error instanceof UnauthorizedException) throw new ForbiddenException('Organization access unavailable'); throw error; }
     }
     return { isPlatform: verified.isPlatform };
+  }
+
+  /** Fresh, strictly organization-scoped session context for a single live
+   * authorization operation. No permission result is cached across events. */
+  async validateOrganizationAccessSession(sessionId: string, userId: string, organizationId: string) {
+    if (!sessionId || !userId || !organizationId) throw new UnauthorizedException('Session upgrade required');
+    await this.sessions.check(sessionId, userId);
+    const verified = await this.assertAccountEnabled(userId, organizationId);
+    if (verified.isPlatform || verified.organizationId !== organizationId || !verified.organization || !verified.membership) {
+      throw new ForbiddenException('Organization access unavailable');
+    }
+    return {
+      role: verified.membership.role,
+      permissions: verified.membership.permissions,
+      featurePlan: verified.organization.featurePlan,
+    };
   }
 
   async recordActivity(sessionId: string, userId: string, portal?: string) {
@@ -271,8 +299,7 @@ export class AuthService {
       );
     }
 
-    const userRepository = this.getUserRepository();
-    const user = organizationId ? await this.findUserByPhone(cleanNumber) : await userRepository.findOneBy({ mobileNumber: cleanNumber });
+    const user = await this.findUserByPhone(cleanNumber);
 
     if (!user || !user.passwordHash) {
       // Execute dummy hashing to mitigate timing enumeration attacks
@@ -305,6 +332,7 @@ export class AuthService {
           phone.trim(),
           cleanDigits,
           cleanDigits.length === 10 ? `+91${cleanDigits}` : null,
+          cleanDigits.length === 10 ? `91${cleanDigits}` : null,
           cleanDigits.startsWith('91') && cleanDigits.length === 12
             ? `+${cleanDigits}`
             : null,
@@ -381,7 +409,6 @@ export class AuthService {
 
     // Cryptographically secure 6-digit OTP
     const otp = randomInt(100000, 1000000).toString();
-    const otpHash = createHash('sha256').update(otp).digest('hex');
     const expiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000);
 
     // Store OTP in Redis
@@ -401,17 +428,30 @@ export class AuthService {
           mobileNumber,
           otp,
         );
-      } catch (err) {
-        this.logger.warn(`WhatsApp OTP delivery error: ${(err as any)?.message}`);
+      } catch {
+        this.logger.warn('WhatsApp OTP delivery failed');
       }
+    }
+
+    if (!deliveredViaWhatsApp) {
+      // Revoke only this request's OTP, preserving any newer request's code.
+      // Retain the cooldown and hourly counter to prevent retry abuse.
+      await this.redis.eval(
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
+        1,
+        otpKey,
+        otp,
+      );
+      throw new HttpException(
+        'WhatsApp could not send your OTP. Try again later or use password login.',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
     }
 
     return {
       success: true,
-      message: deliveredViaWhatsApp
-        ? 'OTP sent via WhatsApp'
-        : 'OTP requested successfully',
-      channel: deliveredViaWhatsApp ? 'whatsapp' : 'system',
+      message: 'OTP sent via WhatsApp',
+      channel: 'whatsapp',
       expiresAt,
       cooldownSeconds: COOLDOWN_SECONDS,
     };
@@ -489,8 +529,7 @@ export class AuthService {
       };
     }
 
-    const userRepository = this.getUserRepository();
-    const user = await userRepository.findOneBy({ mobileNumber: cleanNumber });
+    const user = await this.findUserByPhone(cleanNumber);
 
     if (user) {
       const otp = randomInt(100000, 1000000).toString();
@@ -550,8 +589,7 @@ export class AuthService {
     // Atomically consume recovery OTP
     await this.redis.del(recoveryOtpKey, attemptsKey);
 
-    const userRepository = this.getUserRepository();
-    const user = await userRepository.findOneBy({ mobileNumber: cleanNumber });
+    const user = await this.findUserByPhone(cleanNumber);
     if (!user) {
       throw new UnauthorizedException('User account not found');
     }
@@ -638,10 +676,35 @@ export class AuthService {
       ? await this.authorizationService.getUserMemberships(user.id)
       : [];
 
+    // Entitlements are returned with each membership, never inferred from another society.
+    const scopedMemberships = (await Promise.all(memberships.map(async member => {
+      if (!member.organizationId) return { ...member, featurePlan: 'COMPLETE' as const };
+      const org = await this.dataSource.getRepository(Organization).findOneBy({ id: member.organizationId });
+      if (!org || org.isActive === false || (org.serviceEndDate && org.serviceEndDate < indiaToday())) return null;
+      const featurePlan = org.featurePlan ?? 'COMPLETE';
+      let flatIdentifier: string | null = null;
+      if (member.role === 'RESIDENT') {
+        const resident = await this.dataSource.getRepository(Resident).findOneBy({
+          user_id: user.id, organization_id: member.organizationId, isActive: true, app_access_status: true,
+        });
+        if (!resident) return null;
+        if (resident.flat_id) {
+          const flat = await this.dataSource.getRepository(Flat).findOneBy({ id: resident.flat_id, organization_id: member.organizationId });
+          flatIdentifier = flat?.flat_identifier ?? null;
+        }
+      }
+      if (member.role === 'GUARD') {
+        if (!hasSecurityFeatures(featurePlan)) return null;
+        const staff = await this.dataSource.getRepository(StaffMember).findOneBy({ user_id: user.id, organization_id: member.organizationId });
+        if (!staff || staff.status?.toLowerCase() === 'inactive') return null;
+      }
+      return { ...member, organizationName: org.name, organizationAddress: org.address, flatIdentifier, featurePlan, permissions: hasSecurityFeatures(featurePlan) ? member.permissions : member.permissions.filter(permission => !permission.startsWith('visitor:')) };
+    }))).filter(member => member !== null);
+
     if (user.mobileNumber === PLATFORM_ACCOUNT) {
       return {
         user: { id: user.id, mobileNumber: readPlatformCredentials()?.username ?? '', fullName: 'Platform administrator' },
-        memberships,
+        memberships: scopedMemberships,
       };
     }
     let fullName: string | null = null;
@@ -674,7 +737,7 @@ export class AuthService {
         mobileNumber: user.mobileNumber,
         fullName,
       },
-      memberships,
+      memberships: scopedMemberships,
     };
   }
 }

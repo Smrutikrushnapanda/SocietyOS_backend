@@ -33,3 +33,39 @@ test('platform routes deny society users before reading confidential onboarding 
   await assert.rejects(()=>service.resetPassword('society','user','test-password',context),/Platform administrator access required/);
   await assert.rejects(()=>service.renew('society',{servicePlan:'6_MONTHS'},context),/Platform administrator access required/);
 });
+
+test('platform onboarding reuses an existing administrator identity and never resets its password',async()=>{
+  const oldKey=process.env.ORG_IDENTITY_ENCRYPTION_KEY;
+  process.env.ORG_IDENTITY_ENCRYPTION_KEY='11'.repeat(32);
+  const user={id:'existing-user',mobileNumber:'9000000001',passwordHash:'existing-hash'};
+  const saved:Array<{userId:string;roleId:string;organization_id:string}>=[];
+  const linked:any[]=[];
+  let userWrites=0;
+  const manager={
+    getRepository(entity:any) {
+      if(entity.name==='User') return {createQueryBuilder:()=>({where:()=>({take:()=>({getMany:async()=>[user]})})}),save:async()=>{userWrites++;throw Error('must not change global credentials');}};
+      if(entity.name==='Role') return {findOneBy:async()=>({id:'admin-role',isActive:true})};
+      if(entity.name==='UserRole') return {existsBy:async()=>false,save:async(row:any)=>{saved.push(row);return row;}};
+      if(entity.name==='Organization') return {exists:async()=>false,save:async(row:any)=>row};
+      throw Error('Unexpected repository '+entity.name);
+    },
+    query:async(sql:string,args:any[])=>{
+      if(sql.includes('nextval')) return [{sequence:'1'}];
+      if(sql.includes('INSERT INTO organization_onboarding')) linked.push(args);
+      return [];
+    },
+  };
+  const service=new PlatformOnboardingService({transaction:async(fn:any)=>fn(manager)} as any,{} as any);
+  const dto={adminMobile:'9000000001',adminName:'Existing admin',name:'Second society',address:'Test address',representativeName:'Representative',representativeRole:'PRESIDENT' as const,representativeMobile:'9000000002',representativeEmail:'rep@example.invalid',servicePlan:'6_MONTHS' as const};
+  const upload={originalname:'identity.pdf',mimetype:'application/pdf',buffer:Buffer.from('%PDF-1.7')};
+  const context={userId:'platform',organizationId:null,organization_id:null,isSuperAdmin:true,isCrossOrganization:false,targetOrganizationId:null};
+  try {
+    const result=await service.create(dto,upload,context);
+    assert.equal(saved.length,1); assert.equal(saved[0].userId,user.id); assert.equal(saved[0].organization_id,result.id);
+    assert.equal(linked[0][5],user.id); assert.equal(userWrites,0); assert.equal(user.passwordHash,'existing-hash');
+    await assert.rejects(()=>service.create({...dto,password:'test-password'},upload,context),/Leave the password empty/);
+    assert.equal(saved.length,1); assert.equal(userWrites,0);
+  } finally {
+    if(oldKey===undefined) delete process.env.ORG_IDENTITY_ENCRYPTION_KEY; else process.env.ORG_IDENTITY_ENCRYPTION_KEY=oldKey;
+  }
+});

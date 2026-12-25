@@ -224,11 +224,8 @@ export class VisitorLiveGateway
               .slice(offset, offset + 16)
               .map(async ([socket, identity]) => {
                 try {
-                  if (
-                    !(await this.revalidate(socket, identity)) ||
-                    !(await this.authorization.canReceive(identity, current))
-                  )
-                    return;
+                  if (!socket.connected || identity.expiresAt <= Date.now()) throw new Error('LIVE_AUTH_DENIED');
+                  if (!(await this.authorization.canReceive(identity, current))) return;
                   if (
                     !this.stopped &&
                     socket.connected &&

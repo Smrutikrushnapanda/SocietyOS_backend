@@ -6,9 +6,13 @@
   "private": true,
   "license": "UNLICENSED",
   "scripts": {
+    "test:feature-plan": "node --test dist/organization/testing/feature-plan.test.js dist/auth/testing/portal-login.test.js",
     "build": "node --max-old-space-size=400 ./node_modules/@nestjs/cli/bin/nest.js build",
+    "prestart": "node scripts/local-db.cjs ensure",
     "start": "nest start",
+    "prestart:dev": "node scripts/local-db.cjs ensure",
     "start:dev": "nest start --watch",
+    "prestart:debug": "node scripts/local-db.cjs ensure",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main.js",
     "test:whatsapp-ai": "node --test dist/whatsapp/testing/*.test.js",
@@ -19,7 +23,8 @@
     "test:resident-tickets": "node --test dist/complaints/testing/resident-ticket.test.js",
     "whatsapp:configure-ai": "node scripts/configure-whatsapp-ai.cjs",
     "lint": "eslint \"src/**/*.ts\" --fix",
-    "test:guest-pass:postgres": "node --test dist/visitors/testing/guest-pass.postgres.test.js"
+    "test:guest-pass:postgres": "node --test dist/visitors/testing/guest-pass.postgres.test.js",
+    "perf:phase4": "tsc -p tsconfig.build.json --outDir node_modules/.cache/societyos-phase4 --incremental false && node scripts/polling-phase4-benchmark.cjs"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.1",
@@ -35,6 +40,7 @@
     "class-validator": "^0.15.1",
     "firebase-admin": "^14.5.0",
     "ioredis": "^6.0.0",
+    "livekit-server-sdk": "^2.20.1",
     "pg": "^8.23.0",
     "qrcode": "^1.5.4",
     "reflect-metadata": "^0.2.2",

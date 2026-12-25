@@ -31,71 +31,10 @@ export class VendorsService {
   async findAllVendors(orgContext: any): Promise<Vendor[]> {
     const orgId = this.resolveOrgId(orgContext);
     const repo = this.dataSource.getRepository(Vendor);
-    let items = await repo.find({
+    return repo.find({
       where: { organization_id: orgId },
       order: { created_at: 'ASC' },
     });
-
-    if (items.length === 0) {
-      const defaults = [
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Otis Elevator AMC',
-          service_category: 'Lift & Elevator',
-          contact_person: 'Rajesh Nair',
-          phone: '+91 98210 11223',
-          email: 'rajesh.nair@otis.example.com',
-          sla: '2 Hours 24x7',
-          status: 'Active',
-          notes: 'Emergency elevator helpline and bi-monthly maintenance',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Kirloskar DG AMC',
-          service_category: 'Backup Generators',
-          contact_person: 'Anil Salve',
-          phone: '+91 98330 44556',
-          email: 'service@kirloskar.example.com',
-          sla: '4 Hours',
-          status: 'Active',
-          notes: 'Diesel generator servicing and filter replacements',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'AquaFlow Plumbing Care',
-          service_category: 'Plumbing & Drainage',
-          contact_person: 'Suresh Kumar',
-          phone: '+91 98190 77889',
-          email: 'aquaflow@example.com',
-          sla: '1 Hour',
-          status: 'Active',
-          notes: 'Main riser lines, STP maintenance and pressure pumps',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'SecureForce Security Services',
-          service_category: 'Manned Security',
-          contact_person: 'Capt. Deshmukh',
-          phone: '+91 98201 99001',
-          email: 'ops@secureforce.example.com',
-          sla: 'Instant',
-          status: 'Active',
-          notes: '24/7 security guard deployments and barrier operations',
-        },
-      ];
-
-      await repo.save(defaults);
-      items = await repo.find({
-        where: { organization_id: orgId },
-        order: { created_at: 'ASC' },
-      });
-    }
-
-    return items;
   }
 
   async createVendor(dto: CreateVendorDto, orgContext: any): Promise<Vendor> {
@@ -166,55 +105,11 @@ export class VendorsService {
   async findAllContracts(orgContext: any): Promise<AmcContract[]> {
     const orgId = this.resolveOrgId(orgContext);
     const repo = this.dataSource.getRepository(AmcContract);
-    let items = await repo.find({
+    return repo.find({
       where: { organization_id: orgId },
       relations: { vendor: true },
       order: { created_at: 'DESC' },
     });
-
-    if (items.length === 0) {
-      // Ensure default vendors exist
-      const vendors = await this.findAllVendors(orgContext);
-      if (vendors.length > 0) {
-        const defaults = [
-          {
-            id: randomUUID(),
-            organization_id: orgId,
-            vendor_id: vendors[0].id,
-            contract_name: 'Annual Passenger Elevator Comprehensive Maintenance',
-            contract_type: 'Comprehensive',
-            start_date: '2026-01-01',
-            end_date: '2026-12-31',
-            amount: 240000,
-            status: 'Active',
-            service_coverage: 'Covers all 4 passenger lifts across Wings A & B. 24x7 breakdown response.',
-            renewal_notes: 'Renewal proposal due by November 2026.',
-          },
-          {
-            id: randomUUID(),
-            organization_id: orgId,
-            vendor_id: vendors[1]?.id || vendors[0].id,
-            contract_name: 'Backup Generator Semi-Annual Servicing & Overhaul',
-            contract_type: 'Non-Comprehensive',
-            start_date: '2026-04-01',
-            end_date: '2027-03-31',
-            amount: 120000,
-            status: 'Active',
-            service_coverage: 'Bi-monthly inspections and filter changes. Consumables billed separately.',
-            renewal_notes: 'Annual rate lock guaranteed.',
-          },
-        ];
-
-        await repo.save(defaults);
-        items = await repo.find({
-          where: { organization_id: orgId },
-          relations: { vendor: true },
-          order: { created_at: 'DESC' },
-        });
-      }
-    }
-
-    return items;
   }
 
   async createContract(dto: CreateAmcContractDto, orgContext: any): Promise<AmcContract> {

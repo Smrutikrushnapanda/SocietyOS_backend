@@ -20,6 +20,7 @@ import { ApiTags, ApiResponse } from '@nestjs/swagger';
 import { VisitorVisitService } from './visitor-visit.service';
 import { VisitorVisit } from '../database/entities/visitor-visit.entity';
 import { CreateVisitorVisitDto } from './dto/create-visitor-visit.dto';
+import { LogWalkInDto } from './dto/log-walk-in.dto';
 import { UpdateVisitorVisitDto } from './dto/update-visitor-visit.dto';
 import { PreApproveVisitorVisitDto } from './dto/pre-approve-visitor-visit.dto';
 import { ValidateVisitorPassDto } from './dto/validate-visitor-pass.dto';
@@ -46,6 +47,11 @@ import {
 export class VisitorVisitController {
   constructor(private readonly visitorVisitService: VisitorVisitService) {}
 
+  @Post('walk-in')
+  @RequirePermission('visitor:manage')
+  @RequireOrganizationId()
+  async logWalkIn(@Request() req: any, @Body() dto: LogWalkInDto) { return this.visitorVisitService.logWalkIn(dto, req.orgContext); }
+
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @ApiResponse({ status: HttpStatus.CREATED, type: VisitorVisit })
@@ -63,6 +69,7 @@ export class VisitorVisitController {
         visit_status: createVisitorVisitDto.visit_status,
         visit_purpose: createVisitorVisitDto.visit_purpose,
         expected_entry_time: createVisitorVisitDto.expected_entry_time as any,
+        vehicle_plate: createVisitorVisitDto.vehicle_plate,
       },
       req.orgContext,
     );

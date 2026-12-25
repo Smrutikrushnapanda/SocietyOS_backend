@@ -25,6 +25,7 @@ import { NotificationDeliveryWorker } from '../notifications/delivery/delivery.w
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
 import { NoticeService } from './notice.service';
 import { Poll } from '../database/entities/poll.entity';
+import { Complaint } from '../database/entities/complaint.entity';
 import { pollWhatsAppMessage } from '../polls/poll-delivery-admission';
 
 @Injectable()
@@ -44,7 +45,7 @@ export class NoticeRuntimeService implements OnModuleInit, OnModuleDestroy {
   onModuleInit(): void {
     if (
       process.env.NOTICE_SCHEDULER_ENABLED !== 'true' &&
-      process.env.NOTICE_DELIVERY_ENABLED !== 'true' && process.env.POLL_PUSH_DELIVERY_ENABLED !== 'true'
+      process.env.NOTICE_DELIVERY_ENABLED !== 'true' && process.env.POLL_PUSH_DELIVERY_ENABLED !== 'true' && process.env.COMPLAINT_DELIVERY_ENABLED !== 'true'
     )
       return;
     this.logger.log({
@@ -66,6 +67,13 @@ export class NoticeRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (this.busy || this.stopped) return;
     this.busy = true;
     try {
+      if (process.env.COMPLAINT_DELIVERY_ENABLED === 'true') {
+        if (fcmDispatchGuard.isEnabled()) {
+          const worker = NotificationDeliveryWorker.forComplaints(this.source, this.firebase);
+          for (let i = 0; i < 10 && !this.stopped && process.env.COMPLAINT_DELIVERY_ENABLED === 'true' && fcmDispatchGuard.isEnabled(); i++) if (!(await worker.runOnce())) break;
+        }
+        for (let i = 0; i < 10 && !this.stopped && process.env.COMPLAINT_DELIVERY_ENABLED === 'true'; i++) if (!(await this.whatsappOnce(true))) break;
+      }
       if (process.env.NOTICE_SCHEDULER_ENABLED === 'true')
         await this.publishDue();
       if (process.env.POLL_PUSH_DELIVERY_ENABLED === 'true' && fcmDispatchGuard.isEnabled()) {
@@ -162,13 +170,14 @@ export class NoticeRuntimeService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async whatsappOnce(): Promise<boolean> {
-    if (process.env.NOTICE_DELIVERY_ENABLED !== 'true') return false;
+  async whatsappOnce(complaintOnly = false): Promise<boolean> {
+    const enabled = () => process.env[complaintOnly ? 'COMPLAINT_DELIVERY_ENABLED' : 'NOTICE_DELIVERY_ENABLED'] === 'true';
+    if (!enabled()) return false;
     const store = new PostgresDeliveryStore(
       this.source,
       undefined,
       'WHATSAPP',
-      [NotificationCategory.NOTICE, NotificationCategory.EMERGENCY, NotificationCategory.POLL],
+      complaintOnly ? [NotificationCategory.COMPLAINT] : [NotificationCategory.NOTICE, NotificationCategory.EMERGENCY, NotificationCategory.POLL],
     );
     const row = await store.claim();
     if (!row) return false;
@@ -203,7 +212,8 @@ export class NoticeRuntimeService implements OnModuleInit, OnModuleDestroy {
         typeof settings !== 'object' ||
         !('isEnabled' in settings) ||
         settings.isEnabled !== true ||
-        (row.category !== NotificationCategory.EMERGENCY &&
+        (complaintOnly && 'notifyComplaint' in settings && settings.notifyComplaint !== true) ||
+        (!complaintOnly && row.category !== NotificationCategory.EMERGENCY &&
           'notifyNotice' in settings &&
           settings.notifyNotice !== true)
       ) {
@@ -213,7 +223,7 @@ export class NoticeRuntimeService implements OnModuleInit, OnModuleDestroy {
       const user = await this.source
         .getRepository(User)
         .findOneBy({ id: row.recipient_user_id });
-      const reference = row.category === NotificationCategory.POLL
+      const reference = complaintOnly ? await this.source.getRepository(Complaint).findOneBy({ id: row.reference_id, organization_id: row.organization_id }) : row.category === NotificationCategory.POLL
         ? await this.source.getRepository(Poll).findOneBy({ id: row.reference_id, organization_id: row.organization_id })
         : await this.source.getRepository(Notice).findOneBy({ id: row.reference_id, organization_id: row.organization_id });
       if (!reference || !user?.mobileNumber) {
@@ -225,7 +235,9 @@ export class NoticeRuntimeService implements OnModuleInit, OnModuleDestroy {
         return true;
       }
       let message: string;
-      if (row.category === NotificationCategory.POLL) {
+      if (complaintOnly) {
+        message = 'Your SocietyOS helpdesk request has been updated. Open the app to view its latest status and history.';
+      } else if (row.category === NotificationCategory.POLL) {
         const organization = await this.source.getRepository(Organization).findOneBy({ id: row.organization_id, isActive: true });
         message = pollWhatsAppMessage(reference as Poll, organization?.name || 'Your society');
       } else {
@@ -233,7 +245,7 @@ export class NoticeRuntimeService implements OnModuleInit, OnModuleDestroy {
         const template = await this.whatsapp.renderTemplate(row.organization_id, 'notice', { notice_title: notice.title, notice_content: notice.content });
         message = `${row.category === NotificationCategory.EMERGENCY ? '🚨 *EMERGENCY NOTICE*\n\n' : ''}${template}`;
       }
-      if (this.stopped || process.env.NOTICE_DELIVERY_ENABLED !== 'true') {
+      if (this.stopped || !enabled()) {
         await store.pause(row);
         return false;
       }

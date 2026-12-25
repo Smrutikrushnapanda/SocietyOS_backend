@@ -1,5 +1,6 @@
 import type { MasterSettings } from '../../society-settings/settings.model';
 import { Entity, PrimaryColumn, Column, OneToMany } from 'typeorm';
+import type { FeaturePlan } from '../../organization/feature-plan';
 import { UserRole } from './user-role.entity';
 
 @Entity('organizations')
@@ -27,6 +28,9 @@ export class Organization {
 
   @Column({ name: 'service_plan', type: 'varchar', length: 16, nullable: true })
   servicePlan: string | null;
+
+  @Column({ name: 'feature_plan', type: 'varchar', length: 16, default: 'COMPLETE' })
+  featurePlan: FeaturePlan;
 
   @Column({
     name: 'created_at',

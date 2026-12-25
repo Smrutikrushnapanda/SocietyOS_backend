@@ -86,7 +86,25 @@ export class PostgresDeliveryStore implements DeliveryStore {
   }
   async claim(): Promise<NotificationDelivery | null> {
     const repo = this.source.getRepository(NotificationDelivery);
-    await repo
+    // Most scheduled ticks find no eligible work. Avoid an UPDATE and a
+    // lock-taking transaction in that case. Include expired leases even if
+    // they have exhausted attempts, so crash recovery still runs on time.
+    // This is only a hint: the existing locked claim below is authoritative.
+    const probe = this.source.createQueryBuilder().from('(SELECT 1)', 'probe');
+    const scoped = () => {
+      const qb = probe.subQuery().select('1').from(NotificationDelivery, 'd')
+        .where('d.channel = :channel', { channel: this.channel });
+      if (this.categories) qb.andWhere('d.category IN (:...categories)', { categories: this.categories });
+      return qb;
+    };
+    const ready = scoped().andWhere('d.state IN (:...states) AND d.next_attempt_at <= CURRENT_TIMESTAMP AND d.attempt_count < :max', {
+      states: [DeliveryState.PENDING, DeliveryState.RETRY_WAIT], max: DELIVERY_MAX_ATTEMPTS,
+    });
+    const expired = scoped().andWhere('d.state = :processing AND d.lease_until <= CURRENT_TIMESTAMP', { processing: DeliveryState.PROCESSING });
+    const flags = await probe.select(`EXISTS ${ready.getQuery()}`, 'ready')
+      .addSelect(`EXISTS ${expired.getQuery()}`, 'expired').getRawOne<{ ready: boolean; expired: boolean }>();
+    if (!flags) throw new Error('Delivery work probe unavailable');
+    if (flags.expired) await repo
       .createQueryBuilder()
       .update()
       .set({
@@ -111,6 +129,10 @@ export class PostgresDeliveryStore implements DeliveryStore {
         },
       )
       .execute();
+    // The recovery update delays uncertain retries; if no due row was seen,
+    // the next regular poll handles new work. On ordinary ready-only polls the
+    // single probe replaces (rather than adds to) the previous recovery UPDATE.
+    if (!flags.ready) return null;
     return this.source.transaction(async (manager) => {
       const repository = manager.getRepository(NotificationDelivery);
       const row = await repository

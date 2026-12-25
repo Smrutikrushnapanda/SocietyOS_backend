@@ -1,8 +1,9 @@
-import { IsNotEmpty, IsString, IsOptional, IsInt, Min, IsIn } from 'class-validator';
+import { IsNotEmpty, IsString, IsOptional, IsInt, Min, IsIn, Matches } from 'class-validator';
 
 export class CreatePriorityConfigDto {
   @IsString()
   @IsNotEmpty()
+  @Matches(/^[A-Za-z0-9_]{1,20}$/)
   priority: string;
 
   @IsString()

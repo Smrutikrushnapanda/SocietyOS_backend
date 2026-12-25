@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'crypto';
-import { DataSource, EntityManager } from 'typeorm';
+import { DataSource, EntityManager, IsNull } from 'typeorm';
 import { Organization } from '../database/entities/organization.entity';
 import { User } from '../database/entities/user.entity';
 import { UserRole } from '../database/entities/user-role.entity';
@@ -91,20 +91,24 @@ export class PlatformOnboardingService {
     const repMobile = indianMobile(dto.representativeMobile);
     const today = indiaToday();
     const end = serviceEnd(dto.servicePlan,today,dto.serviceEndDate);
-    const passwordHash = hashPassword(dto.password);
     try {
       return await this.db.transaction(async manager => {
         // Same canonical phone is serialized even across concurrent onboarding.
         await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [mobile]);
         const users = manager.getRepository(User);
-        if (await findPhoneUser(users,mobile)) throw new ConflictException('This administrator mobile is already registered. Use a new account or manage the existing membership separately.');
+        const existingAccount = await findPhoneUser(users,mobile);
+        if (existingAccount && await manager.getRepository(UserRole).existsBy({ userId: existingAccount.id, organization_id: IsNull() })) {
+          throw new ConflictException('Platform accounts cannot be linked to a society.');
+        }
+        if (existingAccount && dto.password) throw new ConflictException('This mobile already has an account. Leave the password empty to reuse its existing credentials.');
+        if (!existingAccount && !dto.password) throw new BadRequestException('Set an initial password for the new administrator.');
         const role = await manager.getRepository(Role).findOneBy({name:'SOCIETY_ADMIN',isActive:true});
         if (!role) throw new ServiceUnavailableException('Society administrator role is unavailable.');
         const org = await manager.getRepository(Organization).save({
           id:randomUUID(), name:nonblank(dto.name), identifier:await this.code(manager,today), address:nonblank(dto.address),
-          isActive:true, serviceStartDate:today, serviceEndDate:end, servicePlan:dto.servicePlan,
+          isActive:true, serviceStartDate:today, serviceEndDate:end, servicePlan:dto.servicePlan, featurePlan:dto.featurePlan ?? 'COMPLETE',
         });
-        const account = await users.save({id:randomUUID(),mobileNumber:mobile,passwordHash,isAuthenticated:false});
+        const account = existingAccount ?? await users.save({id:randomUUID(),mobileNumber:mobile,passwordHash:hashPassword(dto.password!),isAuthenticated:false});
         await manager.getRepository(UserRole).save({userId:account.id,roleId:role.id,organization_id:org.id});
         await manager.query(`INSERT INTO organization_onboarding
           (organization_id,representative_name,representative_role,representative_mobile,representative_email,admin_user_id,admin_name,identity_name,identity_type,identity_size,identity_encrypted)
@@ -156,12 +160,15 @@ export class PlatformOnboardingService {
             adminId=selected;
           } else {
             if (dto.adminUserId) throw new ConflictException('The selected administrator is no longer assigned. Reload the organization.');
-            if (!newHash) throw new BadRequestException('Set a password for the new administrator.');
             await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))',[adminMobile]);
-            if (await findPhoneUser(users,adminMobile)) throw new ConflictException('This administrator mobile is already registered.');
+            const existingAccount = await findPhoneUser(users,adminMobile);
+            if (existingAccount && await memberships.existsBy({ userId: existingAccount.id, organization_id: IsNull() })) throw new ConflictException('Platform accounts cannot be linked to a society.');
+            if (existingAccount && await memberships.existsBy({ userId: existingAccount.id, organization_id: id })) throw new ConflictException('This account already has a role in this society.');
+            if (existingAccount && newHash) throw new ConflictException('This mobile already has an account. Leave the password empty to reuse its existing credentials.');
+            if (!existingAccount && !newHash) throw new BadRequestException('Set a password for the new administrator.');
             const role=await manager.getRepository(Role).findOneBy({name:'SOCIETY_ADMIN',isActive:true});
             if (!role) throw new ServiceUnavailableException('Society administrator role is unavailable.');
-            const account=await users.save({id:randomUUID(),mobileNumber:adminMobile,passwordHash:newHash,isAuthenticated:false});
+            const account=existingAccount ?? await users.save({id:randomUUID(),mobileNumber:adminMobile,passwordHash:newHash!,isAuthenticated:false});
             await memberships.save({userId:account.id,roleId:role.id,organization_id:id});
             adminId=account.id;
           }
@@ -189,6 +196,7 @@ export class PlatformOnboardingService {
           if (passwordChanged) await users.update(adminId,{passwordHash:newHash,updatedAt:new Date()});
           changedUser=adminId;
         }
+        if (dto.featurePlan !== undefined) organization.featurePlan=dto.featurePlan;
         organization.name=nonblank(dto.name);
         organization.address=nonblank(dto.address);
         organization.updatedAt=new Date();

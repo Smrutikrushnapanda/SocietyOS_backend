@@ -54,6 +54,7 @@ export class ResidentDeliveryEligibility implements DeliveryEligibility {
       .findOneBy({ id: row.organization_id, isActive: true });
     return (
       !!organization &&
+      (organization.featurePlan !== 'COMMUNITY' || ![NotificationCategory.SECURITY, NotificationCategory.VISITOR_ARRIVAL, NotificationCategory.VISITOR_APPROVAL].includes(row.category)) &&
       membership?.role?.name === 'RESIDENT' &&
       membership.role.isActive
     );

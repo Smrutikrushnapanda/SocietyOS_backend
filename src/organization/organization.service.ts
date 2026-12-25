@@ -10,6 +10,7 @@ import { DataSource, In } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { Organization } from '../database/entities/organization.entity';
 import { User } from '../database/entities/user.entity';
+import { canonicalPhone, findPhoneUser } from '../auth/phone-identity';
 import { UserRole } from '../database/entities/user-role.entity';
 import { AdminUser } from '../database/entities/admin-user.entity';
 import { normalizeWhatsappNumber } from '../role-admin-menu/dto/admin-user.dto';
@@ -179,13 +180,13 @@ export class OrganizationService {
       throw new NotFoundException(`Organization with id ${orgId} not found`);
     }
 
-    const mobileNumber = (dto.phone ?? '').trim();
+    const mobileNumber = canonicalPhone(dto.phone ?? '');
 
     // 1. Find or create the auth user for this phone number.
     // Repos are resolved by registered entity name (string) — same pattern as
     // resident/staff role grants; avoids loading heavy relation graphs early.
-    const userRepo = this.dataSource.getRepository('User');
-    let user = await userRepo.findOneBy({ mobileNumber } as any);
+    const userRepo = this.dataSource.getRepository(User);
+    let user = await findPhoneUser(userRepo, mobileNumber);
     if (!user) {
       user = userRepo.create({
         id: randomUUID(),

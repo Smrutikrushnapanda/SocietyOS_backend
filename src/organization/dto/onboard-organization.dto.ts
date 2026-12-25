@@ -1,7 +1,9 @@
-import { IsEmail, IsIn, IsOptional, IsString, IsUUID, Length, Matches, MaxLength, MinLength } from 'class-validator';
+import { IsEmail, IsIn, IsOptional, IsString, IsUUID, Length, Matches, MaxLength, MinLength, ValidateIf } from 'class-validator';
+import { FEATURE_PLANS, type FeaturePlan } from '../feature-plan';
 import type { ServicePlan } from '../service-validity';
 
 export class OrganizationContactDto {
+  @ValidateIf((_object, value) => value !== undefined) @IsIn(FEATURE_PLANS) featurePlan?: FeaturePlan;
   @IsString() @Length(1,255) name!: string;
   @IsString() @Length(1,2000) address!: string;
   @IsString() @Length(1,150) representativeName!: string;
@@ -21,7 +23,7 @@ export class EditOrganizationDto extends OrganizationContactDto {
 }
 
 export class OnboardOrganizationDto extends OrganizationContactDto {
-  @IsString() @MinLength(8) @MaxLength(128) password!: string;
+  @IsOptional() @IsString() @MinLength(8) @MaxLength(128) password?: string;
   @IsIn(['6_MONTHS','12_MONTHS','CUSTOM']) servicePlan!: ServicePlan;
   @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) serviceEndDate?: string;
 }

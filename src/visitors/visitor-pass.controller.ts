@@ -10,12 +10,19 @@ import {
   HttpStatus,
   UseGuards,
   Request,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { ApiTags, ApiResponse } from '@nestjs/swagger';
 import { VisitorPassService } from './visitor-pass.service';
 import { VisitorPass } from '../database/entities/visitor-pass.entity';
 import { CreateVisitorPassDto } from './dto/create-visitor-pass.dto';
 import { UpdateVisitorPassDto } from './dto/update-visitor-pass.dto';
+import { IsDateString } from 'class-validator';
+
+class IssueVisitPassDto {
+  @IsDateString()
+  validity_end: string;
+}
 import { AuthGuard } from '../auth/guards/auth.guard';
 import { OrganizationGuard } from '../organization/organization.guard';
 import { PermissionGuard } from '../authorization/permission.guard';
@@ -37,6 +44,13 @@ import {
 @UseGuards(AuthGuard, OrganizationGuard, PermissionGuard)
 export class VisitorPassController {
   constructor(private readonly visitorPassService: VisitorPassService) {}
+
+  @Post('issue/:visitId')
+  @RequirePermission('visitor:manage')
+  @RequireOrganizationId()
+  issue(@Request() req: any, @Param('visitId', ParseUUIDPipe) visitId: string, @Body() dto: IssueVisitPassDto) {
+    return this.visitorPassService.issueApprovedVisitPass(visitId, new Date(dto.validity_end), req.orgContext);
+  }
 
   @Post()
   @HttpCode(HttpStatus.CREATED)

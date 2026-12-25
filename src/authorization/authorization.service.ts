@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, IsNull } from 'typeorm';
 import { Role } from '../database/entities/role.entity';
 import { UserRole } from '../database/entities/user-role.entity';
 
@@ -33,49 +33,32 @@ export class AuthorizationService {
    *    (multi-organization users resolve the correct per-org role).
    *    No membership for the target organization => null (fail-closed,
    *    never a fallback to another organization).
-   * When omitted, the first membership is returned (backward-compatible).
+   * When omitted, only a single membership or platform role is resolved.
    */
   async getUserRole(userId: string, organizationId?: string) {
     const userRoleRepository = this.dataSource.getRepository(UserRole);
     const roleRepository = this.dataSource.getRepository(Role);
 
-    const userRole = await userRoleRepository.findOneBy({ userId });
-    if (!userRole) {
-      return null;
-    }
-
-    const role = await roleRepository.findOneBy({ id: userRole.roleId });
-    if (!role || role.isActive === false) {
-      return null;
-    }
+    const resolve = async (userRole: UserRole | null) => {
+      if (!userRole) return null;
+      const role = await roleRepository.findOneBy({ id: userRole.roleId });
+      if (!role || role.isActive === false) return null;
+      return { userRole, role };
+    };
 
     if (organizationId) {
-      if (role.name === 'SUPER_ADMIN') {
-        // Platform-scoped: the target organization is only the operation's
-        // scope (validated separately by OrganizationContextService).
-        return { userRole, role };
-      }
-      if (userRole.organization_id === organizationId) {
-        return { userRole, role };
-      }
-      // Multi-organization user: resolve the membership for the target org.
-      const membership = await userRoleRepository.findOneBy({
-        userId,
-        organization_id: organizationId,
-      });
-      if (!membership) {
-        return null;
-      }
-      const targetRole = await roleRepository.findOneBy({
-        id: membership.roleId,
-      });
-      if (!targetRole || targetRole.isActive === false) {
-        return null;
-      }
-      return { userRole: membership, role: targetRole };
+      const scoped = await resolve(await userRoleRepository.findOneBy({ userId, organization_id: organizationId }));
+      if (scoped && scoped.role.name !== 'SUPER_ADMIN') return scoped;
+      const platform = await resolve(await userRoleRepository.findOneBy({ userId, organization_id: IsNull() }));
+      return platform?.role.name === 'SUPER_ADMIN' ? platform : null;
     }
 
-    return { userRole, role };
+    const memberships = await userRoleRepository.findBy({ userId });
+    const platform = await resolve(memberships.find(member => member.organization_id === null) ?? null);
+    if (platform?.role.name === 'SUPER_ADMIN') return platform;
+    // A multi-society identity without a selected tenant has no effective role.
+    const scoped = memberships.filter(member => member.organization_id);
+    return scoped.length === 1 ? resolve(scoped[0]) : null;
   }
 
   async getUserPermissions(
@@ -161,12 +144,16 @@ export class AuthorizationService {
       permissions: string[];
     }> = [];
 
+    const resolved = new Map<string, { role: Role | null; permissions: string[] }>();
     for (const ur of allUserRoles) {
-      const role = await roleRepository.findOneBy({ id: ur.roleId });
+      if (!resolved.has(ur.roleId)) {
+        const role = await roleRepository.findOneBy({ id: ur.roleId });
+        resolved.set(ur.roleId, { role, permissions: role && role.isActive !== false ? await this.getRolePermissions(role.id) : [] });
+      }
+      const { role, permissions } = resolved.get(ur.roleId)!;
       if (!role || role.isActive === false) {
         continue;
       }
-      const permissions = await this.getRolePermissions(role.id);
       memberships.push({
         organizationId: ur.organization_id ?? null,
         role: role.name,
@@ -203,21 +190,7 @@ export class AuthorizationService {
     userId: string,
     organizationId: string,
   ): Promise<boolean> {
-    const result = await this.getUserRole(userId);
-    if (!result) {
-      return false;
-    }
-
-    const { role } = result;
-
-    if (role.name === 'SUPER_ADMIN') {
-      return true;
-    }
-
-    const membership = await this.dataSource
-      .getRepository(UserRole)
-      .findOneBy({ userId, organization_id: organizationId });
-    return membership != null;
+    return (await this.getUserRole(userId, organizationId)) !== null;
   }
 
   async getUserRoleName(userId: string): Promise<string | null> {
@@ -237,9 +210,9 @@ export class AuthorizationService {
     role: string;
     organizationId: string | null;
   }> {
-    const { permissions, organizationId: effectiveOrganizationId } =
+    const { permissions, organizationId: effectiveOrganizationId, role } =
       await this.getUserPermissions(userId, targetOrganizationId);
-    const roleName = await this.getUserRoleName(userId);
+    const roleName = role?.name;
 
     return {
       allowed: permissions.includes(permissionName),

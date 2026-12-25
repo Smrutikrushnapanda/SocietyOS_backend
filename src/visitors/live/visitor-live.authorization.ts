@@ -1,15 +1,11 @@
-import { Inject, Injectable, Optional } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { AuthService } from '../../auth/auth.service';
 import { isUUID } from 'class-validator';
-import { DataSource, IsNull } from 'typeorm';
-import type { Redis } from 'ioredis';
-import { UserRole } from '../../database/entities/user-role.entity';
-import { User } from '../../database/entities/user.entity';
-import { Organization } from '../../database/entities/organization.entity';
+import { DataSource } from 'typeorm';
+import { hasSecurityFeatures } from '../../organization/feature-plan';
 import { Resident } from '../../database/entities/resident.entity';
 import { VisitorVisit } from '../../database/entities/visitor-visit.entity';
-import { AuthorizationService } from '../../authorization/authorization.service';
 import type { VisitorLiveEvent } from './visitor-live.events';
 
 export interface LiveCredentials {
@@ -26,12 +22,14 @@ export class VisitorLiveAuthorization {
   constructor(
     private readonly source: DataSource,
     private readonly jwt: JwtService,
-    private readonly authorization: AuthorizationService,
-    @Inject('REDIS_CLIENT') private readonly redis: Pick<Redis, 'get'>,
-    @Optional() private readonly auth?: AuthService,
+    private readonly auth: AuthService,
   ) {}
 
   async authenticate(input: unknown): Promise<LiveIdentity> {
+    return (await this.authorize(input)).identity;
+  }
+
+  private async authorize(input: unknown): Promise<{ identity: LiveIdentity; access: 'staff' | 'resident' }> {
     if (!input || typeof input !== 'object' || Array.isArray(input))
       throw new Error('LIVE_AUTH_DENIED');
     const allowed = ['accessToken', 'organizationId'];
@@ -64,52 +62,22 @@ export class VisitorLiveAuthorization {
     )
       throw new Error('LIVE_AUTH_DENIED');
     if (!('sid' in payload) || typeof payload.sid !== 'string' || !this.auth) throw new Error('LIVE_AUTH_DENIED');
-    await this.auth.validateAccessSession(payload.sid, payload.sub, input.organizationId);
+    const context = await this.auth.validateOrganizationAccessSession(payload.sid, payload.sub, input.organizationId);
     const identity = {
       accessToken: input.accessToken,
       organizationId: input.organizationId,
       userId: payload.sub,
       expiresAt: payload.exp * 1000,
     };
-    if (!(await this.access(identity))) throw new Error('LIVE_AUTH_DENIED');
-    return identity;
-  }
-
-  private async access(
-    identity: LiveIdentity,
-  ): Promise<'staff' | 'resident' | null> {
-    const { userId, organizationId } = identity;
-    const [user, organization, membership, platform] = await Promise.all([
-      this.source.getRepository(User).findOneBy({ id: userId }),
-      this.source
-        .getRepository(Organization)
-        .findOneBy({ id: organizationId, isActive: true }),
-      this.source.getRepository(UserRole).findOne({
-        where: { userId, organization_id: organizationId },
-        relations: { role: true },
-      }),
-      this.source.getRepository(UserRole).findOne({
-        where: { userId, organization_id: IsNull() },
-        relations: { role: true },
-      }),
-    ]);
-    if (!user || !organization) return null;
-    const scoped =
-      platform?.role?.name === 'SUPER_ADMIN' && platform.role.isActive
-        ? platform
-        : membership;
-    if (!scoped?.role?.isActive) return null;
-    const permissions = await this.authorization.getRolePermissions(
-      scoped.roleId,
-    );
+    if (!hasSecurityFeatures(context.featurePlan) || identity.expiresAt <= Date.now()) throw new Error('LIVE_AUTH_DENIED');
     if (
-      ['SUPER_ADMIN', 'SOCIETY_ADMIN', 'GUARD'].includes(scoped.role.name) &&
-      permissions.includes('visitor:read')
+      ['SOCIETY_ADMIN', 'GUARD'].includes(context.role) &&
+      context.permissions.includes('visitor:read')
     )
-      return 'staff';
-    if (scoped.role.name === 'RESIDENT' && permissions.includes('visitor:my'))
-      return 'resident';
-    return null;
+      return { identity, access: 'staff' };
+    if (context.role === 'RESIDENT' && context.permissions.includes('visitor:my'))
+      return { identity, access: 'resident' };
+    throw new Error('LIVE_AUTH_DENIED');
   }
 
   async canReceive(
@@ -121,14 +89,19 @@ export class VisitorLiveAuthorization {
       identity.expiresAt <= Date.now()
     )
       return false;
-    const access = await this.access(identity);
-    if (!access) return false;
+    // Full JWT/session/membership check once per delivery, not once in the
+    // gateway and then again here. Never trust the connection-time role.
+    const fresh = await this.authorize({
+      accessToken: identity.accessToken,
+      organizationId: identity.organizationId,
+    });
+    if (fresh.identity.userId !== identity.userId || fresh.identity.expiresAt !== identity.expiresAt) throw new Error('LIVE_AUTH_DENIED');
     const visit = await this.source.getRepository(VisitorVisit).findOneBy({
       id: event.visitId,
       organization_id: identity.organizationId,
     });
     if (!visit) return false;
-    if (access === 'staff') return true;
+    if (fresh.access === 'staff') return true;
     return !!(await this.source.getRepository(Resident).findOneBy({
       id: visit.host_resident_id,
       user_id: identity.userId,

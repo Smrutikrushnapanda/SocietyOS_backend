@@ -1,15 +1,19 @@
-import { Entity, Column, ManyToOne, Unique, PrimaryColumn, JoinColumn } from 'typeorm';
+import { Entity, Column, ManyToOne, Unique, PrimaryGeneratedColumn, Index, JoinColumn } from 'typeorm';
 import { User } from './user.entity';
 import { Role } from './role.entity';
 import { Organization } from './organization.entity';
 
 @Entity('user_roles')
 @Unique(['userId', 'organization_id'])
+@Index('uq_user_roles_platform_user', ['userId'], { unique: true, where: 'organization_id IS NULL' })
 export class UserRole {
-  @PrimaryColumn('uuid', { name: 'user_id' })
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Column('uuid', { name: 'user_id' })
   userId: string;
 
-  @PrimaryColumn('uuid', { name: 'role_id' })
+  @Column('uuid', { name: 'role_id' })
   roleId: string;
 
   @Column({ name: 'organization_id', type: 'uuid', nullable: true })

@@ -1,3 +1,4 @@
+import { RequireSecurityFeature } from '../organization/feature-plan';
 import {
   Controller,
   ForbiddenException,
@@ -71,6 +72,7 @@ export class ReportsController {
   }
 
   @Get('visitors')
+  @RequireSecurityFeature()
   @RequirePermission('report:read')
   @RequireOrganizationId()
   async getVisitors(@Request() req: any, @Query() query: VisitorsReportQueryDto) {

@@ -438,16 +438,22 @@ export class ResidentService {
         .andWhere('resident.organization_id = :organizationId', {
           organizationId,
         })
+        .andWhere('resident.isActive = :isActive', { isActive: true })
         .getOne();
     } else if (typeof repo.findOneBy === 'function') {
       resident = await repo.findOneBy({
         user_id: userId,
         organization_id: organizationId,
+        isActive: true,
       } as any);
     }
 
     if (!resident) {
       throw new NotFoundException('Resident record not found');
+    }
+
+    if (resident.app_access_status === false) {
+      throw new ForbiddenException('Resident app access is disabled');
     }
 
     return resident;

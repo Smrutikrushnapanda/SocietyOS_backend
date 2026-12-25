@@ -834,3 +834,14 @@ test('admin formatting-only update preserves the existing identity and membershi
   assert.equal(f.table('AdminUser')[0].fullName, 'Updated Admin');
   assert.equal(f.table('UserRole').length, 2);
 });
+
+test('same resident phone creates a separate membership in another society without replacing the original', async () => {
+  const f = fixture('resident');
+  const second = await f.resident.onboardResident({name:'Second society resident',phone:'9000000001'}, {organizationId:'society-b'});
+  assert.equal(second.user_id,'original-user');
+  assert.equal(f.table('User').length,1);
+  assert.deepEqual(f.table('UserRole').filter(row=>row.userId==='original-user').map(row=>row.organization_id).sort(), ['society-a','society-b']);
+  await assert.rejects(() => f.resident.onboardResident({name:'Duplicate',phone:'9000000001'}, org), /already registered/);
+  await assert.rejects(() => f.resident.update('resident-a',{phone:'9000000002'},org), /shared by multiple societies/);
+  assert.equal(f.table('User')[0].mobileNumber,'9000000001');
+});

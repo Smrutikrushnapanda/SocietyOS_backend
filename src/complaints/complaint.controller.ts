@@ -44,6 +44,26 @@ export class ComplaintController {
     return this.complaintService.findMyPage(req.user.id, req.orgContext, query);
   }
 
+  @Get('my/priorities')
+  @RequirePermission('complaint:my')
+  @RequireOrganizationId()
+  async getMyPriorities(@Request() req: any) {
+    const items = await this.complaintService.findAllPriorities(req.orgContext);
+    return items.filter(item => item.status === 'Active').map(({ id, priority, name, order_severity, response_deadline_minutes, resolution_deadline_minutes, status }) => ({ id, priority, name, order_severity, response_deadline_minutes, resolution_deadline_minutes, status }));
+  }
+
+  @Get('directory')
+  @RequirePermission('complaint:manage')
+  @RequireOrganizationId()
+  directory(@Request() req: any) { return this.complaintService.directory(req.orgContext); }
+
+  @Post('admin')
+  @RequirePermission('complaint:manage')
+  @RequireOrganizationId()
+  createForResident(@Request() req: any, @Body() dto: CreateComplaintDto) {
+    return this.complaintService.createForResident(dto, { ...req.orgContext, actorUserId: req.user.id });
+  }
+
   @Get('priorities')
   @RequirePermission('complaint:read')
   @RequireOrganizationId()

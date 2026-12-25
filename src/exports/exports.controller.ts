@@ -1,3 +1,4 @@
+import { RequireSecurityFeature } from '../organization/feature-plan';
 import {
   Controller,
   ForbiddenException,
@@ -78,6 +79,7 @@ export class ExportsController {
   }
 
   @Get('visitors')
+  @RequireSecurityFeature()
   @RequirePermission('report:export')
   @RequireOrganizationId()
   @Header('Content-Type', 'text/csv; charset=utf-8')

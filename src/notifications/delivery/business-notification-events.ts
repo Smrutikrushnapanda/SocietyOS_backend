@@ -148,7 +148,7 @@ export class BusinessNotificationEvents {
     referenceId: string,
     event: string,
   ): Promise<void> {
-    if (!this.enabled(organizationId)) return;
+    if (!(category === NotificationCategory.COMPLAINT && process.env.COMPLAINT_DELIVERY_ENABLED === 'true') && !this.enabled(organizationId)) return;
     const resident = await manager.getRepository(Resident).findOneBy({
       id: residentId,
       organization_id: organizationId,
@@ -173,7 +173,8 @@ export class BusinessNotificationEvents {
     referenceId: string,
     event: string,
   ): Promise<void> {
-    if (!this.enabled(organizationId)) return;
+    const complaintDelivery = category === NotificationCategory.COMPLAINT && process.env.COMPLAINT_DELIVERY_ENABLED === 'true';
+    if (!complaintDelivery && !this.enabled(organizationId)) return;
     const eligibility = new BusinessDeliveryEligibility(this.source);
     const input = {
       organization_id: organizationId,
@@ -188,6 +189,9 @@ export class BusinessNotificationEvents {
       new PostgresDeliveryStore(this.source, manager),
       eligibility,
     ).enqueue(input);
+    if (complaintDelivery) {
+      await new NotificationDeliveryService(new PostgresDeliveryStore(this.source, manager, 'WHATSAPP'), eligibility).enqueue({ ...input, idempotency_key: notificationEventKey(`${event}:whatsapp`) });
+    }
   }
 }
 

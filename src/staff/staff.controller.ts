@@ -1,3 +1,4 @@
+import { RequireSecurityFeature } from '../organization/feature-plan';
 import {
   Controller,
   Get,
@@ -39,6 +40,7 @@ export class StaffController {
   // --- SHIFTS (Before :id route) ---
 
   @Get('shifts')
+  @RequireSecurityFeature()
   @RequirePermission('staff:read')
   @RequireOrganizationId()
   async getShifts(@Request() req: any): Promise<GuardShift[]> {
@@ -46,6 +48,7 @@ export class StaffController {
   }
 
   @Post('shifts')
+  @RequireSecurityFeature()
   @RequirePermission('staff:manage')
   @RequireOrganizationId()
   async createShift(
@@ -56,6 +59,7 @@ export class StaffController {
   }
 
   @Put('shifts/:id')
+  @RequireSecurityFeature()
   @RequirePermission('staff:manage')
   @RequireOrganizationId()
   async updateShift(
@@ -67,6 +71,7 @@ export class StaffController {
   }
 
   @Delete('shifts/:id')
+  @RequireSecurityFeature()
   @RequirePermission('staff:manage')
   @RequireOrganizationId()
   async deleteShift(
@@ -79,6 +84,7 @@ export class StaffController {
   // --- ROTA (Before :id route) ---
 
   @Get('rota')
+  @RequireSecurityFeature()
   @RequirePermission('staff:read')
   @RequireOrganizationId()
   async getRota(@Request() req: any): Promise<DutyRota[]> {
@@ -86,6 +92,7 @@ export class StaffController {
   }
 
   @Post('rota')
+  @RequireSecurityFeature()
   @RequirePermission('staff:manage')
   @RequireOrganizationId()
   async createRota(
@@ -96,6 +103,7 @@ export class StaffController {
   }
 
   @Put('rota/:id')
+  @RequireSecurityFeature()
   @RequirePermission('staff:manage')
   @RequireOrganizationId()
   async updateRota(
@@ -107,6 +115,7 @@ export class StaffController {
   }
 
   @Delete('rota/:id')
+  @RequireSecurityFeature()
   @RequirePermission('staff:manage')
   @RequireOrganizationId()
   async deleteRota(
@@ -150,6 +159,7 @@ export class StaffController {
   }
 
   @Post('onboard-guard')
+  @RequireSecurityFeature()
   @RequirePermission('staff:manage')
   @RequireOrganizationId()
   async onboardGuard(

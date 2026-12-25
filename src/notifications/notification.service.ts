@@ -10,7 +10,8 @@ import {
   Optional,
   BadRequestException,
 } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, Not, In } from 'typeorm';
+import type { FeaturePlan } from '../organization/feature-plan';
 import { Notification } from '../database/entities/notification.entity';
 import { User } from '../database/entities/user.entity';
 import { NOTIFICATION_PROVIDER } from './interfaces/INotificationProvider.interface';
@@ -163,7 +164,11 @@ export class NotificationService {
       );
   }
 
-  async page(userId: string, organizationId: string, page = 1, unread = false, state?: string) {
+  private visibleTypes(plan?: FeaturePlan) {
+    return plan === 'COMMUNITY' ? { type: Not(In(['VISITOR_ARRIVAL', 'VISITOR_APPROVAL', 'VISITOR', 'SECURITY', 'PARCEL'])) } : {};
+  }
+
+  async page(userId: string, organizationId: string, page = 1, unread = false, state?: string, plan?: FeaturePlan) {
     this.requireRecipient(userId, organizationId);
     if (!Number.isInteger(page) || page < 1 || page > 10000)
       throw new BadRequestException('Invalid notification page');
@@ -171,6 +176,7 @@ export class NotificationService {
     const where = {
       recipient_user_id: userId,
       organization_id: organizationId,
+      ...this.visibleTypes(plan),
       ...(state === 'read' ? { is_read: true } : unread || state === 'unread' ? { is_read: false } : {}),
     };
     const [items, total] = await this.dataSource
@@ -187,10 +193,11 @@ export class NotificationService {
   async findAllForUser(
     userId: string,
     organizationId: string,
+    plan?: FeaturePlan,
   ): Promise<Notification[]> {
     this.requireRecipient(userId, organizationId);
     return this.dataSource.getRepository(Notification).find({
-      where: { recipient_user_id: userId, organization_id: organizationId },
+      where: { recipient_user_id: userId, organization_id: organizationId, ...this.visibleTypes(plan) },
       order: { created_at: 'DESC' },
     });
   }
@@ -199,6 +206,7 @@ export class NotificationService {
     id: string,
     userId: string,
     organizationId: string,
+    plan?: FeaturePlan,
   ): Promise<Notification> {
     this.requireRecipient(userId, organizationId);
     const notification = await this.dataSource
@@ -208,6 +216,7 @@ export class NotificationService {
           id,
           recipient_user_id: userId,
           organization_id: organizationId,
+          ...this.visibleTypes(plan),
         },
       });
 
@@ -221,8 +230,9 @@ export class NotificationService {
     id: string,
     userId: string,
     organizationId: string,
+    plan?: FeaturePlan,
   ): Promise<Notification> {
-    const notification = await this.findOneForUser(id, userId, organizationId);
+    const notification = await this.findOneForUser(id, userId, organizationId, plan);
     if (notification.is_read) return notification;
 
     notification.is_read = true;

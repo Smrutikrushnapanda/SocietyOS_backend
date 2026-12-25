@@ -1,3 +1,4 @@
+import { hasSecurityFeatures } from '../organization/feature-plan';
 import {
   BadRequestException,
   Injectable,
@@ -82,71 +83,10 @@ export class StaffService {
   async findAllStaff(orgContext: any): Promise<Array<StaffMember & StaffAppRoleSummary>> {
     const orgId = this.resolveOrgId(orgContext);
     const repo = this.dataSource.getRepository(StaffMember);
-    let items = await repo.find({
+    const items = await repo.find({
       where: { organization_id: orgId },
       order: { created_at: 'ASC' },
     });
-
-    if (items.length === 0) {
-      const defaults = [
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Ramesh Singh',
-          role: 'Head Security Officer',
-          phone: '+91 98201 11223',
-          gate: 'Gate 1 (Main Entry)',
-          shift: 'Morning (06:00 - 14:00)',
-          status: 'On Duty',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Manoj Kumar',
-          role: 'Security Guard',
-          phone: '+91 98202 22334',
-          gate: 'Gate 2 (Pedestrian)',
-          shift: 'Morning (06:00 - 14:00)',
-          status: 'On Duty',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Vikas Yadav',
-          role: 'Security Guard',
-          phone: '+91 98203 33445',
-          gate: 'Gate 1 (ANPR Barrier)',
-          shift: 'Evening (14:00 - 22:00)',
-          status: 'Off Duty',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Dinesh Patil',
-          role: 'Estate Maintenance Supervisor',
-          phone: '+91 98204 44556',
-          gate: 'Clubhouse Desk',
-          shift: 'General (09:00 - 18:00)',
-          status: 'Active',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Suresh Plumber',
-          role: 'Plumbing AMC Specialist',
-          phone: '+91 98205 55667',
-          gate: 'On-Call Campus',
-          shift: 'General (09:00 - 18:00)',
-          status: 'Active',
-        },
-      ];
-
-      await repo.save(defaults);
-      items = await repo.find({
-        where: { organization_id: orgId },
-        order: { created_at: 'ASC' },
-      });
-    }
 
     return this.attachAppRoles(items, orgId);
   }
@@ -306,9 +246,9 @@ export class StaffService {
    */
   async findAssignableRoles(orgContext: any): Promise<AssignableStaffRole[]> {
     const isSuperAdmin = orgContext?.isSuperAdmin === true;
-    const allowed = isSuperAdmin
+    const allowed = (isSuperAdmin
       ? [...ASSIGNABLE_STAFF_ROLES]
-      : [...SOCIETY_ADMIN_ASSIGNABLE_ROLES];
+      : [...SOCIETY_ADMIN_ASSIGNABLE_ROLES]).filter(role => hasSecurityFeatures(orgContext?.featurePlan) || role !== 'GUARD');
 
     const roles = await this.dataSource
       .getRepository(Role)
@@ -351,6 +291,7 @@ export class StaffService {
       throw new NotFoundException('Role not found or inactive');
     }
 
+    if (role.name === 'GUARD' && !hasSecurityFeatures(orgContext?.featurePlan)) throw new ForbiddenException('Guard access is not included in this society plan.');
     if (!(ASSIGNABLE_STAFF_ROLES as readonly string[]).includes(role.name)) {
       throw new ForbiddenException(
         `Role '${role.name}' cannot be assigned to staff members`,
@@ -469,6 +410,7 @@ export class StaffService {
     orgContext: any,
   ): Promise<StaffMember> {
     const orgId = this.resolveOrgId(orgContext);
+    if (!hasSecurityFeatures(orgContext?.featurePlan)) throw new ForbiddenException('Guard access is not included in this society plan.');
     const guardUser = await this.ensureGuardUserAndRole(dto.phone, orgId);
 
     const staffRepo = this.dataSource.getRepository(StaffMember);
@@ -603,67 +545,10 @@ export class StaffService {
   async findAllShifts(orgContext: any): Promise<GuardShift[]> {
     const orgId = this.resolveOrgId(orgContext);
     const repo = this.dataSource.getRepository(GuardShift);
-    let items = await repo.find({
+    return repo.find({
       where: { organization_id: orgId },
       order: { created_at: 'ASC' },
     });
-
-    if (items.length === 0) {
-      const defaults = [
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Morning Shift (Alpha)',
-          start_time: '06:00 AM',
-          end_time: '02:00 PM',
-          required_guards: 4,
-          assigned_guards: 4,
-          assigned_gates: 'Gate 1, Gate 2',
-          status: 'Active',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Evening Shift (Bravo)',
-          start_time: '02:00 PM',
-          end_time: '10:00 PM',
-          required_guards: 4,
-          assigned_guards: 4,
-          assigned_gates: 'Gate 1, Gate 2',
-          status: 'Active',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'Night Shift (Charlie)',
-          start_time: '10:00 PM',
-          end_time: '06:00 AM',
-          required_guards: 3,
-          assigned_guards: 3,
-          assigned_gates: 'Gate 1 Only (Gate 2 Locked)',
-          status: 'Active',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          name: 'General Maintenance (Delta)',
-          start_time: '09:00 AM',
-          end_time: '06:00 PM',
-          required_guards: 2,
-          assigned_guards: 2,
-          assigned_gates: 'Facility Office',
-          status: 'Active',
-        },
-      ];
-
-      await repo.save(defaults);
-      items = await repo.find({
-        where: { organization_id: orgId },
-        order: { created_at: 'ASC' },
-      });
-    }
-
-    return items;
   }
 
   async createShift(dto: CreateShiftDto, orgContext: any): Promise<GuardShift> {
@@ -724,68 +609,10 @@ export class StaffService {
   async findAllRota(orgContext: any): Promise<DutyRota[]> {
     const orgId = this.resolveOrgId(orgContext);
     const repo = this.dataSource.getRepository(DutyRota);
-    let items = await repo.find({
+    return repo.find({
       where: { organization_id: orgId },
       order: { created_at: 'ASC' },
     });
-
-    if (items.length === 0) {
-      const defaults = [
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          date: 'Today',
-          guard_name: 'Ramesh Singh',
-          shift_name: 'Morning Shift (Alpha)',
-          gate: 'Gate 1 (Main ANPR)',
-          status: 'On Duty',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          date: 'Today',
-          guard_name: 'Manoj Kumar',
-          shift_name: 'Morning Shift (Alpha)',
-          gate: 'Gate 2 (Pedestrian)',
-          status: 'On Duty',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          date: 'Today',
-          guard_name: 'Vikas Yadav',
-          shift_name: 'Evening Shift (Bravo)',
-          gate: 'Gate 1 (Main ANPR)',
-          status: 'Scheduled',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          date: 'Tomorrow',
-          guard_name: 'Ramesh Singh',
-          shift_name: 'Morning Shift (Alpha)',
-          gate: 'Gate 1 (Main ANPR)',
-          status: 'Scheduled',
-        },
-        {
-          id: randomUUID(),
-          organization_id: orgId,
-          date: 'Tomorrow',
-          guard_name: 'Manoj Kumar',
-          shift_name: 'Evening Shift (Bravo)',
-          gate: 'Gate 2 (Pedestrian)',
-          status: 'Scheduled',
-        },
-      ];
-
-      await repo.save(defaults);
-      items = await repo.find({
-        where: { organization_id: orgId },
-        order: { created_at: 'ASC' },
-      });
-    }
-
-    return items;
   }
 
   async createRota(dto: CreateRotaDto, orgContext: any): Promise<DutyRota> {

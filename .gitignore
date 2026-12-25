@@ -32,4 +32,5 @@ uploads/
 *.spec.ts
 
 # TypeORM migrations
-src/database/migrations/
+src/database/migrations/*
+!src/database/migrations/1796802000000-AddOrganizationFeaturePlan.ts

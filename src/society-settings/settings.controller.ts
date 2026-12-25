@@ -1,3 +1,4 @@
+import { hasSecurityFeatures, RequireSecurityFeature } from '../organization/feature-plan';
 import { Body, Controller, Delete, ForbiddenException, Get, Param, ParseUUIDPipe, Patch, Post, Request, Res, UploadedFile, UseGuards, UseInterceptors, ServiceUnavailableException } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
@@ -24,6 +25,13 @@ export class SocietySettingsController {
     if (!role || !['SUPER_ADMIN', 'SOCIETY_ADMIN', 'RESIDENT', 'GUARD'].includes(role) || (admin && !['SUPER_ADMIN', 'SOCIETY_ADMIN'].includes(role))) throw new ForbiddenException('Society access denied');
     return { org, role, user: { id: req.user.id, roles: [role] } };
   }
+  @Get('visitor-rules')
+  @RequireSecurityFeature()
+  async visitorRules(@Request() req: any) { return this.settings.visitorRules((await this.actor(req)).org); }
+  @Patch('visitor-rules')
+  @RequireSecurityFeature()
+  @UseGuards(PermissionGuard) @RequirePermission('society:manage')
+  async saveVisitorRules(@Request() req: any, @Body() body: unknown) { return this.settings.saveVisitorRules((await this.actor(req, true)).org, body); }
   @Get('public')
   async publicSettings(@Request() req: any) {
     const actor = await this.actor(req);
@@ -71,6 +79,7 @@ export class SocietySettingsController {
   @UseGuards(PermissionGuard) @RequirePermission('society:manage')
   async testTemplate(@Request() req: any, @Body() dto: TemplateTestDto) {
     const actor = await this.actor(req, true);
+    if (!hasSecurityFeatures(req.orgContext.featurePlan) && dto.template === 'visitorArrival') throw new ForbiddenException('Visitor notifications are not included in this society plan.');
     const text = await this.whatsapp.renderTemplate(actor.org, dto.template, { resident_name: 'Sample Resident', visitor_name: 'Sample Visitor', gate_name: 'Main Gate', flat_number: 'Sample Flat', amount: '100.00', due_date: 'Sample due date', notice_title: 'Sample notice', notice_content: 'This is a template preview message.' });
     const result = await this.whatsapp.getProvider().sendMessage(dto.recipientNumber, `[TEST MESSAGE]\n\n${text}`);
     if (!result.success) throw new ServiceUnavailableException(result.error || 'WhatsApp gateway did not accept the test message');

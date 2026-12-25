@@ -24,6 +24,7 @@ export interface BrandingSettings {
   accent: 'forest' | 'blue' | 'plum'; officePhone: string; officeEmail: string; officeHours: string; officeOpenTime: string; officeCloseTime: string;
 }
 export interface MasterSettings {
+  visitorRules?: import('./visitor-rules').VisitorRules;
   profile: { registrationNumber: string; currencyCode: CurrencyCode };
   branding: BrandingSettings;
   emergencyContacts: EmergencyContact[];

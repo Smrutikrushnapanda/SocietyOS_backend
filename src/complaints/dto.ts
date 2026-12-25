@@ -5,6 +5,7 @@ import {
   IsString,
   IsUUID,
   MaxLength,
+  Matches,
 } from 'class-validator';
 
 export enum ComplaintCategory {
@@ -43,8 +44,8 @@ export class CreateComplaintDto {
   assigned_to?: string;
 
   @IsOptional()
-  @IsEnum(['LOW', 'MEDIUM', 'HIGH'])
-  priority?: 'LOW' | 'MEDIUM' | 'HIGH';
+  @Matches(/^[A-Z0-9_]{1,20}$/)
+  priority?: string;
 }
 
 export class UpdateComplaintDto {
@@ -53,8 +54,8 @@ export class UpdateComplaintDto {
   status?: string;
 
   @IsOptional()
-  @IsEnum(['LOW', 'MEDIUM', 'HIGH'])
-  priority?: 'LOW' | 'MEDIUM' | 'HIGH';
+  @Matches(/^[A-Z0-9_]{1,20}$/)
+  priority?: string;
 
   @IsOptional()
   @IsUUID()

@@ -88,6 +88,9 @@ export class FirebaseNotificationProvider
       ...(!payload.dataOnly && payload.data?.category === 'POLL' ? {
         android: { priority: 'high' as const, notification: { channelId: 'society-polls', icon: 'ic_notification', color: '#205c4a' } },
       } : {}),
+      ...(!payload.dataOnly && payload.data?.category === 'COMPLAINT' ? {
+        android: { priority: 'high' as const, notification: { channelId: 'society-complaints', icon: 'ic_notification', color: '#205c4a' } },
+      } : {}),
     };
 
     try {

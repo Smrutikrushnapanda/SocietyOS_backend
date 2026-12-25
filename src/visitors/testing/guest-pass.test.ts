@@ -103,6 +103,22 @@ test('manual guard verification enforces the wait and current IST visit date wit
   await assert.rejects(f.service.update(visit.id, manualVerification, guardContext), ConflictException);
 });
 
+test('checkout records completion once and does not permit a never-entered visitor to exit', async () => {
+  const f = fixture();
+  const visit = { id: 'exit-1', organization_id: context.organization_id, visitor_id: 'visitor-1', host_resident_id: f.host.id, visit_status: 'PENDING', createdAt: new Date(), actual_entry_time: null } as VisitorVisit;
+  f.visits.push(visit);
+  await assert.rejects(f.service.update(visit.id, { visit_status: 'COMPLETED' }, context), ConflictException);
+  await assert.rejects(f.service.update(visit.id, { visit_status: 'CONFIRMED' }, context), ConflictException);
+  visit.visit_status = 'CONFIRMED';
+  visit.actual_entry_time = new Date(Date.now() - 60000);
+  const exited = await f.service.update(visit.id, { visit_status: 'COMPLETED' }, context);
+  assert.equal(exited.visit_status, 'COMPLETED');
+  assert.ok(exited.updatedAt > visit.actual_entry_time);
+  const time = exited.updatedAt;
+  assert.equal((await f.service.update(visit.id, { visit_status: 'COMPLETED' }, context)).updatedAt, time);
+  await assert.rejects(f.service.update(visit.id, { visit_status: 'CONFIRMED' }, context), ConflictException);
+});
+
 test('expired or reversed range fails before creating visitor, visit or pass', async () => {
   for (const validity_end of [new Date(Date.now() - 60000).toISOString(), new Date(Date.now() + 30000).toISOString(), 'invalid']) {
     const f = fixture();

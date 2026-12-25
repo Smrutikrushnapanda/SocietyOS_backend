@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Organization } from '../database/entities/organization.entity';
+import { hasSecurityFeatures, type FeaturePlan } from './feature-plan';
 import { indiaToday } from './service-validity';
 
 export type OrganizationContext = {
@@ -16,6 +17,7 @@ export type OrganizationContext = {
   isCrossOrganization: boolean;
   targetOrganizationId: string | null;
   serviceExpired?: boolean;
+  featurePlan?: FeaturePlan;
 };
 
 type AuthRequest = Request & { user: { id: string; mobileNumber?: string } };
@@ -45,30 +47,32 @@ export class OrganizationContextService {
 
     // Look up ALL user roles (a user can have multiple memberships).
     const allUserRoles = await userRoleRepository.findBy({ userId: userId });
+    // Resolve each distinct role once within this request; no cross-request
+    // cache, so membership changes remain visible on the next request.
+    const roleIds = [...new Set(allUserRoles.map(ur => ur.roleId))];
+    const resolvedRoles = await Promise.all(roleIds.map(id => roleRepository.findOneBy({ id })));
+    const rolesById = new Map(roleIds.map((id, index) => [id, resolvedRoles[index]]));
 
     // Determine if the user holds the SUPER_ADMIN role in any organization.
     // SUPER_ADMIN is platform-scoped (organization_id NULL).
     let isSuperAdmin = false;
 
     for (const ur of allUserRoles) {
-      const r = await roleRepository.findOneBy({ id: ur.roleId });
-      if (r && r.name === 'SUPER_ADMIN' && ur.organization_id === null) {
+      const r = rolesById.get(ur.roleId);
+      if (r && r.isActive !== false && r.name === 'SUPER_ADMIN' && ur.organization_id === null) {
         isSuperAdmin = true;
         break;
       }
     }
 
     // Extract organization_id and role name from each membership.
-    const memberships = allUserRoles.map(async (ur) => {
-      const r = await roleRepository.findOneBy({ id: ur.roleId });
+    const membershipsResolved = allUserRoles.map((ur) => {
+      const r = rolesById.get(ur.roleId);
       return {
         organization_id: ur.organization_id ?? null,
-        roleName: r?.name ?? null,
+        roleName: r?.isActive === false ? null : r?.name ?? null,
       };
     });
-
-    // Resolve all memberships to a parallel array.
-    const membershipsResolved = await Promise.all(memberships);
 
     // Determine the target organization from the X-Organization-Id header.
     // This header is honored ONLY for users who have an actual membership
@@ -79,6 +83,7 @@ export class OrganizationContextService {
     let organizationId: string | null = null;
     let targetOrganizationId: string | null = null;
     let serviceExpired = false;
+    let featurePlan: FeaturePlan | undefined;
 
     if (isSuperAdmin) {
       // SUPER_ADMIN: the target organization comes from the validated header.
@@ -92,6 +97,7 @@ export class OrganizationContextService {
           });
           if (organization && organization.isActive) {
             organizationId = targetOrganizationId;
+            featurePlan = organization.featurePlan;
           } else {
             organizationId = null;
             targetOrganizationId = null;
@@ -114,12 +120,7 @@ export class OrganizationContextService {
           const requestedMembership = membershipsResolved.find(
             (m) => m.organization_id === requestedOrgId,
           );
-          const requestedRole = requestedMembership?.roleName
-            ? await roleRepository.findOneBy({
-                name: requestedMembership.roleName,
-              })
-            : null;
-          if (requestedRole) {
+          if (requestedMembership?.roleName) {
             organizationId = requestedOrgId;
             targetOrganizationId = requestedOrgId;
           }
@@ -127,13 +128,10 @@ export class OrganizationContextService {
         // If the user does NOT have a membership in the requested org,
         // organizationId stays null → fail-closed (no fallback).
       } else {
-        // No X-Organization-Id supplied: use the user's first
-        // non-SUPER_ADMIN membership (deterministic: first in DB order).
-        const firstNonSuper = membershipsResolved.find(
-          (m) => m.roleName !== 'SUPER_ADMIN',
-        );
-        if (firstNonSuper) {
-          organizationId = firstNonSuper.organization_id ?? null;
+        // With several societies, an explicit validated header is required.
+        const eligible = membershipsResolved.filter(m => m.organization_id && m.roleName && m.roleName !== 'SUPER_ADMIN');
+        if (eligible.length === 1) {
+          organizationId = eligible[0].organization_id;
         }
         // If the user has no memberships at all, organizationId stays null
         // → fail-closed in guards.
@@ -149,14 +147,21 @@ export class OrganizationContextService {
           if (!organization || !organization.isActive) {
             organizationId = null;
             targetOrganizationId = null;
-          } else if (organization.serviceEndDate && organization.serviceEndDate < indiaToday()) {
-            serviceExpired = true;
+          } else {
+            featurePlan = organization.featurePlan;
+            if (organization.serviceEndDate && organization.serviceEndDate < indiaToday()) serviceExpired = true;
           }
         } catch {
           organizationId = null;
           targetOrganizationId = null;
         }
       }
+    }
+
+    // A guard-only membership cannot provide organization access on Community.
+    if (!isSuperAdmin && !hasSecurityFeatures(featurePlan) && membershipsResolved.some(member => member.organization_id === organizationId && member.roleName === 'GUARD')) {
+      organizationId = null;
+      targetOrganizationId = null;
     }
 
     const crossOrg =
@@ -172,6 +177,7 @@ export class OrganizationContextService {
       isCrossOrganization: crossOrg,
       targetOrganizationId,
       ...(serviceExpired ? { serviceExpired: true } : {}),
+      ...(featurePlan ? { featurePlan } : {}),
     };
   }
 

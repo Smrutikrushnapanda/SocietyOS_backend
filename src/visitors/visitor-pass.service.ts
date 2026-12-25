@@ -322,6 +322,17 @@ export class VisitorPassService {
     return visitorPass;
   }
 
+  async issueApprovedVisitPass(visitId: string, end: Date, orgContext: any) {
+    if (!Number.isFinite(end.getTime()) || end.getTime() <= Date.now() || end.getTime() > Date.now() + 31 * 86400000) {
+      throw new BadRequestException('Pass validity must end within the next 31 days');
+    }
+    const pass = await this.ensureVisitorPassForVisit(visitId, orgContext, 'Society Admin', end);
+    if (pass.pass_status !== 'ACTIVE' || new Date(pass.validity_end).getTime() <= Date.now()) {
+      throw new BadRequestException('An expired or revoked pass cannot be reissued; create a new approved visit');
+    }
+    return pass;
+  }
+
   async ensureVisitorPassForVisit(
     visitId: string,
     passedOrgContext?: any,
